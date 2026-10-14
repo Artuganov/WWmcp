@@ -112,6 +112,12 @@ const ownerTypeSchema = z
  * каталога не окажется.
  */
 export function filesCatalogFor(ownerType: string): string {
+  // Справочник файлов передан сам — берём как есть. Так работают файлы раздела «Файлы»
+  // (папки Catalog_ПапкиФайлов): содержимое лежит в версиях, и ХранилищеФайлов связано
+  // с Catalog_ВерсииФайлов, а не с карточкой Catalog_Файлы. Карточка версии несёт те же
+  // поля (Description, Расширение, Размер, ТипХраненияФайла, Том_Key, ПутьКФайлу).
+  const asIs = ownerType.trim();
+  if (/^Catalog_\S+ПрисоединенныеФайлы$/.test(asIs) || asIs === "Catalog_ВерсииФайлов") return asIs;
   const bare = ownerType.replace(/^(Document|Catalog|BusinessProcess|Task)_/i, "").trim();
   if (!bare) throw new Error(`Не понял тип владельца: «${ownerType}»`);
   return `Catalog_${bare}ПрисоединенныеФайлы`;
