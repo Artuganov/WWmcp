@@ -21,6 +21,7 @@ import {
   getAttachedFileSchema, handleGetAttachedFile,
   findAttachedFilesSchema, handleFindAttachedFiles,
   exportAttachedFilesSchema, handleExportAttachedFiles,
+  listFileFoldersSchema, handleListFileFolders,
 } from "./tools/files.js";
 import {
   getDocumentsSchema, handleGetDocuments,
@@ -137,7 +138,7 @@ export const MODULE_TOOL_COUNTS = {
   shortcuts: 5,   // find_by_description + get_by_key + count_entities + set_deletion_mark + get_recent_documents
   batch: 3,       // batch_create_documents + batch_update_catalog_items + batch_query
   changes: 2,     // poll_changes_since + list_subscriptions
-  files: 5,       // attach_file + list/get/find_attached_files + export_attached_files
+  files: 6,       // attach_file + list/get/find_attached_files + export_attached_files + list_file_folders
 } as const;
 
 /**
@@ -588,13 +589,14 @@ export function createServer(): McpServer {
   if (modules.has("files")) {
     writeTool(
       "attach_file",
-      "Прикрепить файл к объекту 1С (счёт к заказу поставщику, оффер к интересу и т.п.). " +
-      "Файл передаётся содержимым в base64 ИЛИ ссылкой source_url — по ссылке сервер скачает " +
-      "сам, и для больших файлов это единственный разумный путь: base64 в аргументах упирается " +
-      "в лимит контекста. Данные кладутся в информационную базу; текст файла не извлекается и " +
-      "в том на диске файл не переносится — это штатная работа 1С. " +
-      "Параметр folder кладёт файл сразу в папку карточки («Черновик», «Договор»), " +
-      "иначе он попадёт в корень и переносить придётся руками.",
+      "Прикрепить файл к объекту 1С (счёт к заказу поставщику, оффер к интересу и т.п.) или положить " +
+      "его в папку раздела «Файлы». Файл передаётся содержимым в base64 ИЛИ ссылкой source_url — по " +
+      "ссылке сервер скачает сам, и для больших файлов это единственный разумный путь. Запись идёт " +
+      "штатно через БСП (HTTP-сервис расширения MCP_Файлы): способ хранения — из настроек базы (том), " +
+      "у файлов папок создаётся версия. Раздел «Файлы»: owner_type = Catalog_ПапкиФайлов и folder_path " +
+      "«Декларации соответствия/Поставщик/…» — недостающие папки создаются (create_folders=false — ошибка). " +
+      "Тот же файл в папке уже есть — ошибка; on_conflict=new_version кладёт следующую версию, skip — пропускает. " +
+      "Параметр folder кладёт обычное вложение в папку карточки («Черновик», «Договор»).",
       attachFileSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleAttachFile(params) }],
@@ -604,7 +606,8 @@ export function createServer(): McpServer {
     server.tool(
       "list_attached_files",
       "Список присоединённых файлов объекта 1С по его Ref_Key. Содержимое не возвращает — " +
-      "только карточки (имя, расширение, размер, дата, способ хранения).",
+      "только карточки (имя, расширение, размер, дата, способ хранения). Для папки раздела «Файлы» — " +
+      "owner_type = Catalog_ПапкиФайлов, файлы только самой папки (с подпапками — find_attached_files).",
       listAttachedFilesSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleListAttachedFiles(params) }],
@@ -613,9 +616,9 @@ export function createServer(): McpServer {
 
     server.tool(
       "get_attached_file",
-      "Скачать присоединённый файл: карточка плюс содержимое в base64. Файлы, лежащие в томе " +
-      "на диске сервера 1С, через OData недоступны — для них возвращается пояснение, а не пустое " +
-      "содержимое.",
+      "Скачать присоединённый файл: карточка плюс содержимое в base64 — из базы или из тома на диске. " +
+      "Для файлов раздела «Файлы» (owner_type = Catalog_ПапкиФайлов) отдаётся текущая версия. " +
+      "Тяжелее пары десятков килобайт — export_attached_files.",
       getAttachedFileSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleGetAttachedFile(params) }],
@@ -626,7 +629,8 @@ export function createServer(): McpServer {
       "find_attached_files",
       "Найти файлы сразу по многим типам владельцев: отбор по дате создания, владельцу, " +
       "имени, расширению. Единой таблицы всех присоединённых файлов в 1С нет — у каждого " +
-      "типа владельца свой справочник, поэтому инструмент обходит их пачкой. Содержимое не " +
+      "типа владельца свой справочник, поэтому инструмент обходит их пачкой. folder_ref / folder_path — " +
+      "поиск в папке раздела «Файлы» вместе с подпапками (recursive). Содержимое не " +
       "возвращает, только карточки; за байтами — get_attached_file.",
       findAttachedFilesSchema.shape,
       withErrorHandling(async (params) => ({
@@ -637,13 +641,23 @@ export function createServer(): McpServer {
     server.tool(
       "export_attached_files",
       "Выгрузить файлы ссылками: кладёт их на бэкенд и возвращает ссылки со сроком жизни в час. " +
-      "Больше десяти файлов складываются в один архив — это поведение по умолчанию, управляется archive. " + +
+      "Больше десяти файлов складываются в один архив — это поведение по умолчанию, управляется archive. " +
       "Для всего, что тяжелее пары десятков килобайт, использовать именно этот инструмент, а не " +
       "get_attached_file: ответ любого инструмента обрезается на 50 000 символов, то есть ~37 КБ " +
       "исходного файла, и base64 всё равно занял бы контекст модели.",
       exportAttachedFilesSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleExportAttachedFiles(params) }],
+      })),
+    );
+
+    server.tool(
+      "list_file_folders",
+      "Дерево папок раздела «Файлы» (Catalog_ПапкиФайлов): Ref_Key, имя, полный путь, родитель, " +
+      "пометка удаления, число файлов в папке и с подпапками. root_path — только одна ветка.",
+      listFileFoldersSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleListFileFolders(params) }],
       })),
     );
   }

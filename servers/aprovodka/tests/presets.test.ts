@@ -26,6 +26,7 @@ const TOOL_NAMES = new Set([
   "batch_create_documents", "batch_update_catalog_items", "batch_query",
   "poll_changes_since", "list_subscriptions",
   "attach_file", "list_attached_files", "get_attached_file",
+  "find_attached_files", "export_attached_files", "list_file_folders",
 ]);
 
 const PREFIX_BY_KIND: Record<string, string> = {

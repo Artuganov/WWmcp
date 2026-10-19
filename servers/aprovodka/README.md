@@ -11,7 +11,7 @@
 
 > MCP server for **1C:Enterprise** REST API via OData 3.0 — catalogs, documents, registers,
 > accounting, constants, reports, batch ops & change-tracking + metadata discovery.
-> 37 tools across 12 modules. HTTP Basic auth. Stdio + Streamable HTTP transports.
+> 40 tools across 12 modules. HTTP Basic auth. Stdio + Streamable HTTP transports.
 
 [![npm](https://img.shields.io/npm/v/@theyahia/aprovodka)](https://www.npmjs.com/package/@theyahia/aprovodka)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -147,17 +147,29 @@ Tool names, arguments, return formats, and the `ONEC_*` env vars are unchanged.
 
 ### Attached files — `files`
 
-> Bytes go to `Catalog_ХранилищеДвоичныхДанных` and are linked to the file card through
-> `InformationRegister_ХранилищеФайлов` (`ТипХраненияФайла = ВИнформационнойБазе`).
-> Writing into a disk volume (`ВТомахНаДиске`) is not possible over OData — the server's
-> file system is out of reach. Text extraction is left to 1C (`СтатусИзвлеченияТекста =
-> НеИзвлечен`); files already uploaded are moved to volumes by the standard 1C job.
+> **Writing goes through the 1C extension `MCP_Файлы`** (HTTP service `/hs/mcpfiles`, source:
+> `new_tetrapak/app/1с/Расш_MCPФайлы_HTTPСервис.txt`). It calls the standard library (БСП), so a
+> file lands exactly like a manual upload: the storage method comes from the database settings
+> (disk volume), files in «Файлы» folders get a version and `ТекущаяВерсия`, `СведенияОФайлах` /
+> `НаличиеФайлов` are updated. If the extension is missing (HTTP 404), ordinary attachments fall
+> back to the old OData path (bytes in `Catalog_ХранилищеДвоичныхДанных`, `ВИнформационнойБазе`);
+> folder files and new versions are refused — without БСП they would have no version.
+>
+> **«Файлы» section.** Folders are `Catalog_ПапкиФайлов`, their files are `Catalog_Файлы` with
+> versions in `Catalog_ВерсииФайлов` (bytes belong to the version). Pass
+> `owner_type = Catalog_ПапкиФайлов` to any file tool; the files catalog is resolved automatically.
+>
+> **Volume files are read from disk** when the volume is mounted (`ONEC_FILE_VOLUMES`), otherwise
+> through `/hs/mcpfiles/content`.
 
 | Tool | Description |
 |------|-------------|
-| `attach_file` | Attach a file to a document or catalog item (`content_base64` or `source_url`). Identical content is deduplicated by SHA-256 hash, the way the database does it itself. |
-| `list_attached_files` | List files attached to an owner, with size, extension and storage type. |
-| `get_attached_file` | Download one attached file's bytes (only for `ВИнформационнойБазе`). |
+| `attach_file` | Attach a file to a document or catalog item, or put it into a «Файлы» folder (`folder_path` like `Декларации соответствия/Supplier/…`; missing folders are created unless `create_folders=false`). Same name in the same folder → error; `on_conflict = new_version \| skip`. Content via `content_base64` or `source_url`. |
+| `list_attached_files` | List files attached to an owner (or lying in one folder), with size, extension and storage type. |
+| `get_attached_file` | Download one file's bytes — from the database, a mounted volume or the HTTP service; for folder files the current version. |
+| `find_attached_files` | Search files across many owner types by date, owner, name, extension; `folder_ref` / `folder_path` (+ `recursive`) for «Файлы» folders. |
+| `export_attached_files` | Upload files to the backend and return one-hour links (one archive for more than ten). |
+| `list_file_folders` | The «Файлы» folder tree: path, parent, deletion mark, file counts. |
 
 > **Note on write/posting tools.** `post_document`/`unpost_document`/`delete_document`,
 > `get_accumulation_balance` (virtual `Balance`) and `write_information_register` follow the
@@ -261,6 +273,9 @@ Includes session management (`mcp-session-id` header), CORS, graceful shutdown.
 | `ONEC_AUDIT_LOG` | no | Path to a JSONL audit ledger for every gated write. Fail-closed: if it cannot be written, the write is refused. |
 | `ONEC_AUDIT_ACTOR` | no | Actor name recorded in the ledger (defaults to `ONEC_LOGIN`). |
 | `ONEC_FILES_AUTHOR_REF` | no | `Ref_Key` of the user recorded as the author of files created by `attach_file`. Without it the file card has no author and looks like nobody's. |
+| `ONEC_FILES_SERVICE` | no | Path of the `MCP_Файлы` HTTP service (default `/hs/mcpfiles`); `off` — never call it (old OData path only, folder files refused). |
+| `ONEC_FILE_VOLUMES` | no | Local mounts of 1C file volumes, `1c_path=local_path`, comma-separated, e.g. `/mnt/1c-files/=/mnt/1c-files`. |
+| `EXPORT_UPLOAD_URL` / `EXPORT_UPLOAD_TOKEN` | no | Backend endpoint and token for `export_attached_files`. |
 | `HTTP_PORT` | no | If set, server runs in HTTP mode on this port. |
 
 **Backward-compat:** `1C_BASE_URL`, `1C_LOGIN`, `1C_PASSWORD` are also accepted as fallback.

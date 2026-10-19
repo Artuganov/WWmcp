@@ -179,6 +179,19 @@ export async function oneCPost(path: string, body: unknown): Promise<unknown> {
   return guardWrite({ method: "POST", path, body }, () => oneCRawWrite("POST", path, body), oneCGet);
 }
 
+/**
+ * POST в HTTP-сервис расширения (`/hs/...`) — та же защита записи, что у OData,
+ * но со своим таймаутом: загрузка файла в том идёт дольше пятнадцати секунд.
+ * Повторов нет — POST не идемпотентен (см. BaseHttpClient).
+ */
+export async function oneCServicePost(path: string, body: unknown, timeout = 120_000): Promise<unknown> {
+  return guardWrite(
+    { method: "POST", path, body },
+    () => withOneCErrorEnrichment(limited(() => getClient().request({ method: "POST", path, body, timeout }))),
+    oneCGet,
+  );
+}
+
 export async function oneCPatch(path: string, body: unknown): Promise<unknown> {
   return guardWrite({ method: "PATCH", path, body }, () => oneCRawWrite("PATCH", path, body), oneCGet);
 }

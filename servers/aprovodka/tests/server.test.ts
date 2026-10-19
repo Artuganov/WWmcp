@@ -79,9 +79,9 @@ describe("countRegisteredTools", () => {
     process.env = { ...originalEnv };
   });
 
-  it("default config = 37 tools (5 meta + 32 optional)", () => {
+  it("default config = 40 tools (5 meta + 35 optional)", () => {
     delete process.env["ONEC_SERVICES"];
-    expect(countRegisteredTools(getEnabledModules())).toBe(37);
+    expect(countRegisteredTools(getEnabledModules())).toBe(40);
   });
 
   it("ONEC_SERVICES=catalogs = 8 tools (5 meta + 3 catalog)", () => {
@@ -169,11 +169,11 @@ describe("ONEC_WRITE_MODE=deny", () => {
     "attach_file",
   ];
 
-  it("registers exactly 24 tools and none of them writes", async () => {
+  it("registers exactly 27 tools and none of them writes", async () => {
     delete process.env["ONEC_SERVICES"];
     process.env["ONEC_WRITE_MODE"] = "deny";
     const names = await listRegisteredTools();
-    expect(names.length).toBe(24);
+    expect(names.length).toBe(27);
     for (const w of WRITE_TOOLS) expect(names).not.toContain(w);
     // approve_write/rollback_write тоже не нужны — одобрять нечего.
     expect(names).not.toContain("approve_write");
@@ -200,7 +200,7 @@ describe("ONEC_WRITE_MODE=deny", () => {
       process.env["ONEC_WRITE_MODE"] = mode;
       const names = await listRegisteredTools();
       for (const w of WRITE_TOOLS) expect(names, mode).toContain(w);
-      expect(names.length, mode).toBe(mode === "off" ? 37 : 39);
+      expect(names.length, mode).toBe(mode === "off" ? 40 : 42);
       expect(names.length, mode).toBe(countRegisteredTools(getEnabledModules()));
     }
   });

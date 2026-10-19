@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { z } from "zod";
-import { oneCGet, oneCPost, buildODataPath, buildKeyedPath, escapeODataString } from "../client.js";
+import { oneCGet, oneCPost, oneCPatch, oneCServicePost, buildODataPath, buildKeyedPath, escapeODataString } from "../client.js";
 import { refKeySchema } from "../validation.js";
 
 /**
@@ -32,12 +32,54 @@ import { refKeySchema } from "../validation.js";
  *
  * ── Чего этот инструмент НЕ делает ───────────────────────────────────────
  *
- * Не извлекает текст файла (СтатусИзвлеченияТекста = «НеИзвлечен») и не
- * кладёт файл в том. Полноценно это делает БСП «РаботаСФайлами.ДобавитьФайл»
- * на стороне 1С; когда появится HTTP-сервис расширения, инструмент можно
- * переключить на него, не меняя контракт. Уже загруженные файлы при этом
- * переносятся штатной обработкой «Перенос файлов в тома».
+ * Сам по OData не извлекает текст и не кладёт файл в том. Поэтому запись идёт
+ * через HTTP-сервис расширения «MCP_Файлы» (ONEC_FILES_SERVICE, по умолчанию
+ * /hs/mcpfiles): он зовёт БСП, и файл ложится туда же и так же, как при ручной
+ * загрузке. Исходник сервиса — new_tetrapak/app/1с/Расш_MCPФайлы_HTTPСервис.txt.
+ * Если расширения в базе нет (404), обычные вложения пишутся по-старому прямо
+ * в ИБ, а файлы папок — нет: без БСП у них не будет версии.
+ *
+ * ── Раздел «Файлы» (папки) ───────────────────────────────────────────────
+ *
+ * Папки — Catalog_ПапкиФайлов, файлы в них — Catalog_Файлы с версиями. Владелец
+ * у карточки составной (ВладелецФайла + ВладелецФайла_Type, без _Key), групп в
+ * справочнике нет. Байты привязаны к версии (Catalog_ВерсииФайлов), карточка
+ * указывает на текущую через ТекущаяВерсия_Key.
  */
+
+/** HTTP-сервис расширения MCP_Файлы. «off» — не звать, писать по-старому. */
+function filesService(): string | null {
+  const raw = process.env["ONEC_FILES_SERVICE"]?.trim() ?? "/hs/mcpfiles";
+  if (!raw || raw === "off") return null;
+  return "/" + raw.replace(/^\/+|\/+$/g, "");
+}
+
+/** Справочник файлов раздела «Файлы» — у него свои правила, см. шапку. */
+export const FOLDER_FILES = "Catalog_Файлы";
+const FOLDERS = "Catalog_ПапкиФайлов";
+const EMPTY_REF = "00000000-0000-0000-0000-000000000000";
+
+/** Условие «файлы этого владельца» — у Catalog_Файлы владелец составной. */
+export function ownerCondition(filesCatalog: string, ownerRef: string): string {
+  return filesCatalog === FOLDER_FILES
+    ? `ВладелецФайла eq cast(guid'${ownerRef}', '${FOLDERS}')`
+    : `ВладелецФайла_Key eq guid'${ownerRef}'`;
+}
+
+/** Поля карточки для списков: у Catalog_Файлы нет ВладелецФайла_Key, зато есть версия. */
+function listSelect(filesCatalog: string): string {
+  const base = "Ref_Key,Description,Расширение,Размер,ДатаСоздания,ТипХраненияФайла,ПутьКФайлу,Том_Key";
+  return filesCatalog === FOLDER_FILES
+    ? base + ",ВладелецФайла,ТекущаяВерсия_Key"
+    : base + ",ВладелецФайла_Key";
+}
+
+/** Сводим карточку Catalog_Файлы к виду остальных: ВладелецФайла → ВладелецФайла_Key. */
+function normalizeCard(f: Record<string, unknown>): Record<string, unknown> {
+  if (!("ВладелецФайла" in f) || "ВладелецФайла_Key" in f) return f;
+  const { ВладелецФайла, ...rest } = f;
+  return { ...rest, ВладелецФайла_Key: ВладелецФайла };
+}
 
 /** Ссылка на пользователя — автор файла. Без него карточка выглядит ничьей. */
 const DEFAULT_AUTHOR = process.env.ONEC_FILES_AUTHOR_REF?.trim() || "";
@@ -117,7 +159,8 @@ export function filesCatalogFor(ownerType: string): string {
   // с Catalog_ВерсииФайлов, а не с карточкой Catalog_Файлы. Карточка версии несёт те же
   // поля (Description, Расширение, Размер, ТипХраненияФайла, Том_Key, ПутьКФайлу).
   const asIs = ownerType.trim();
-  if (/^Catalog_\S+ПрисоединенныеФайлы$/.test(asIs) || asIs === "Catalog_ВерсииФайлов") return asIs;
+  if (/^Catalog_\S+ПрисоединенныеФайлы$/.test(asIs) || asIs === "Catalog_ВерсииФайлов" || asIs === FOLDER_FILES) return asIs;
+  if (asIs === FOLDERS) return FOLDER_FILES;
   const bare = ownerType.replace(/^(Document|Catalog|BusinessProcess|Task)_/i, "").trim();
   if (!bare) throw new Error(`Не понял тип владельца: «${ownerType}»`);
   return `Catalog_${bare}ПрисоединенныеФайлы`;
@@ -150,7 +193,10 @@ async function fetchSource(url: string): Promise<Buffer> {
 
 export const attachFileSchema = z.object({
   owner_type: ownerTypeSchema,
-  owner_ref_key: refKeySchema.describe("Ref_Key документа или элемента, к которому прикрепляем"),
+  owner_ref_key: refKeySchema.optional().describe(
+    "Ref_Key документа или элемента, к которому прикрепляем. Для Catalog_ПапкиФайлов — папка; " +
+    "вместе с folder_path путь считается от неё, без него — от корня раздела «Файлы».",
+  ),
   file_name: z.string().min(1).describe("Имя файла с расширением, например «QH-Lab3.docx»"),
   description: z.string().optional().describe("Описание файла (не имя) — попадёт в поле «Описание»"),
   content_base64: z.string().optional().describe(
@@ -164,12 +210,146 @@ export const attachFileSchema = z.object({
     "Ref_Key пользователя-автора. По умолчанию берётся из ONEC_FILES_AUTHOR_REF.",
   ),
   folder: z.string().optional().describe(
-    "Имя папки в карточке файлов владельца, например «Черновик». Папка должна уже существовать.",
+    "Имя папки в карточке файлов владельца, например «Черновик». Папка должна уже существовать. " +
+    "Не для раздела «Файлы» — там folder_path.",
   ),
   folder_ref_key: refKeySchema.optional().describe(
     "Ref_Key папки — когда известен точно; тогда folder не нужен.",
   ),
+  folder_path: z.string().optional().describe(
+    "Только для owner_type = Catalog_ПапкиФайлов: путь папки в разделе «Файлы» через «/», " +
+    "например «Декларации соответствия/Haide Packaging/Ламинат Haide PE». Недостающие папки создаются.",
+  ),
+  create_folders: z.boolean().default(true).describe(
+    "Создавать недостающие папки folder_path. false — вместо создания вернуть ошибку.",
+  ),
+  on_conflict: z.enum(["error", "new_version", "skip"]).optional().describe(
+    "Файл с тем же именем у того же владельца уже есть: error — ошибка (по умолчанию для папок), " +
+    "new_version — следующая версия существующего файла, skip — ничего не делать и вернуть его. " +
+    "Для обычных вложений проверка идёт, только если параметр передан.",
+  ),
 });
+
+/** «А / Б/В/» → ["А","Б","В"]. Пустые звенья — ошибка, а не молчаливый пропуск. */
+export function splitFolderPath(path: string): string[] {
+  const parts = path.split("/").map((p) => p.trim());
+  while (parts.length && parts[parts.length - 1] === "") parts.pop();
+  while (parts.length && parts[0] === "") parts.shift();
+  if (!parts.length) throw new Error("folder_path пустой");
+  if (parts.some((p) => p === "")) throw new Error(`В folder_path пустое звено: «${path}»`);
+  return parts;
+}
+
+type FolderRow = { Ref_Key: string; Description: string; Parent_Key: string; DeletionMark: boolean };
+
+/** Все папки раздела «Файлы». Их единицы-десятки, поэтому дерево строим у себя. */
+async function loadFolders(): Promise<FolderRow[]> {
+  const res = (await oneCGet(
+    buildODataPath(FOLDERS, {
+      $select: "Ref_Key,Description,Parent_Key,DeletionMark",
+      $top: "5000",
+      $format: "json",
+    }),
+  )) as { value?: FolderRow[] };
+  return res?.value ?? [];
+}
+
+/** Полные пути папок «А/Б/В» по их Ref_Key. */
+function folderPaths(folders: FolderRow[]): Map<string, string> {
+  const byRef = new Map(folders.map((f) => [f.Ref_Key, f]));
+  const paths = new Map<string, string>();
+  const pathOf = (ref: string, depth = 0): string => {
+    const known = paths.get(ref);
+    if (known !== undefined) return known;
+    const f = byRef.get(ref);
+    if (!f || depth > 50) return "";
+    const parent = f.Parent_Key && f.Parent_Key !== EMPTY_REF ? pathOf(f.Parent_Key, depth + 1) : "";
+    const full = parent ? `${parent}/${f.Description}` : f.Description;
+    paths.set(ref, full);
+    return full;
+  };
+  for (const f of folders) pathOf(f.Ref_Key);
+  return paths;
+}
+
+/**
+ * Папка по пути от корня «Файлов» (или от base). Ищем только среди не помеченных
+ * на удаление: помеченная «Goldstone» не должна принимать новые файлы. Недостающие
+ * звенья создаём, если разрешено, с автором в Ответственном — как при ручном создании.
+ */
+async function resolveFolderPath(
+  path: string,
+  opts: { base?: string; create: boolean; author: string },
+): Promise<{ ref: string; created: string[] }> {
+  const parts = splitFolderPath(path);
+  const folders = (await loadFolders()).filter((f) => !f.DeletionMark);
+  let parent = opts.base ?? EMPTY_REF;
+  const created: string[] = [];
+  const walked: string[] = [];
+
+  for (const name of parts) {
+    walked.push(name);
+    const same = folders.filter(
+      (f) => (f.Parent_Key || EMPTY_REF) === parent && f.Description.trim().toLowerCase() === name.toLowerCase(),
+    );
+    if (same.length > 1) throw new Error(`Папок «${walked.join("/")}» несколько — уточните owner_ref_key`);
+    if (same.length === 1) {
+      parent = same[0].Ref_Key;
+      continue;
+    }
+    if (!opts.create) {
+      const siblings = folders.filter((f) => (f.Parent_Key || EMPTY_REF) === parent).map((f) => f.Description);
+      throw new Error(
+        `Папки «${walked.join("/")}» нет, а create_folders=false.` +
+          (siblings.length ? ` На этом уровне есть: ${siblings.join(", ")}.` : ""),
+      );
+    }
+    const body: Record<string, unknown> = { Description: name, Parent_Key: parent, ДатаСоздания: odataDate(new Date()) };
+    if (opts.author) body.Ответственный_Key = opts.author;
+    const made = unwrapWrite(await oneCPost(buildODataPath(FOLDERS, { $format: "json" }), body)) as { Ref_Key?: string };
+    if (!made?.Ref_Key) throw new Error(`1С не вернула Ref_Key новой папки «${walked.join("/")}»`);
+    folders.push({ Ref_Key: made.Ref_Key, Description: name, Parent_Key: parent, DeletionMark: false });
+    created.push(walked.join("/"));
+    parent = made.Ref_Key;
+  }
+  return { ref: parent, created };
+}
+
+/** Запись в режиме preview/approval возвращает конверт — нам нужен сам ответ 1С. */
+function unwrapWrite(res: unknown): unknown {
+  if (res && typeof res === "object" && "write_safety" in res) {
+    const env = res as { write_safety: string; result?: unknown };
+    if (env.write_safety !== "executed") {
+      throw new Error("Запись ждёт подтверждения (ONEC_WRITE_MODE ≠ off) — загрузка файла по шагам так не проходит.");
+    }
+    return env.result;
+  }
+  return res;
+}
+
+/** Файл с тем же именем и расширением у того же владельца (не помеченный на удаление). */
+async function findSameName(
+  filesCatalog: string,
+  ownerRef: string,
+  base: string,
+  ext: string,
+): Promise<string | null> {
+  const res = (await oneCGet(
+    buildODataPath(filesCatalog, {
+      $filter: `${ownerCondition(filesCatalog, ownerRef)} and Description eq '${escapeODataString(base)}' and DeletionMark eq false`,
+      $select: "Ref_Key,Расширение",
+      $top: "20",
+      $format: "json",
+    }),
+  )) as { value?: Array<{ Ref_Key?: string; Расширение?: string }> };
+  const hit = (res?.value ?? []).find((f) => (f.Расширение ?? "").toLowerCase() === ext.toLowerCase());
+  return hit?.Ref_Key ?? null;
+}
+
+/** HTTP-сервиса нет в базе: расширение не установлено или не опубликовано. */
+function isMissingService(e: unknown): boolean {
+  return Boolean(e && typeof e === "object" && (e as { status?: number }).status === 404);
+}
 
 /**
  * Найти папку в карточке присоединённых файлов владельца.
@@ -226,6 +406,16 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
     throw new Error("Передано и content_base64, и source_url — оставьте что-то одно");
   }
 
+  const filesCatalog = filesCatalogFor(params.owner_type);
+  const isFolderFile = filesCatalog === FOLDER_FILES;
+  const service = filesService();
+  if (params.folder_path && !isFolderFile) {
+    throw new Error("folder_path — только для owner_type = Catalog_ПапкиФайлов; для папок карточки вложений есть folder");
+  }
+  if (isFolderFile && !service) {
+    throw new Error("ONEC_FILES_SERVICE=off: файлы папок пишутся только через HTTP-сервис MCP_Файлы — без БСП у них не будет версии");
+  }
+
   const bytes = params.source_url
     ? await fetchSource(params.source_url)
     : Buffer.from(params.content_base64 as string, "base64");
@@ -236,10 +426,137 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
   }
 
   const hash = createHash("sha256").update(bytes).digest("base64");
-  const base64 = bytes.toString("base64");
   const { base, ext } = splitFileName(params.file_name);
-  const filesCatalog = filesCatalogFor(params.owner_type);
   const author = params.author_ref_key || DEFAULT_AUTHOR;
+
+  // Владелец: папка по пути или переданная ссылка.
+  let ownerRef = params.owner_ref_key ?? "";
+  let createdFolders: string[] = [];
+  if (params.folder_path) {
+    const r = await resolveFolderPath(params.folder_path, {
+      base: params.owner_ref_key,
+      create: params.create_folders ?? true,
+      author,
+    });
+    ownerRef = r.ref;
+    createdFolders = r.created;
+  }
+  if (!ownerRef) throw new Error("Нужен owner_ref_key (или folder_path для раздела «Файлы»)");
+
+  // Тот же файл уже лежит. В папках по умолчанию это ошибка: полсотни деклараций
+  // раскладываются пачкой, и повторный прогон не должен плодить дубли.
+  const conflict = params.on_conflict ?? (isFolderFile ? "error" : undefined);
+  let existingRef: string | null = null;
+  if (conflict) {
+    existingRef = await findSameName(filesCatalog, ownerRef, base, ext);
+    if (existingRef && conflict === "error") {
+      throw new Error(
+        `Файл «${params.file_name}» тут уже есть (${existingRef}). ` +
+          "on_conflict=new_version — положить следующей версией, skip — пропустить.",
+      );
+    }
+    if (existingRef && conflict === "skip") {
+      return JSON.stringify({
+        ref_key: existingRef,
+        files_catalog: filesCatalog,
+        owner_ref_key: ownerRef,
+        file_name: params.file_name,
+        skipped: true,
+        created_folders: createdFolders,
+      });
+    }
+  }
+
+  if (service) {
+    try {
+      return await attachViaService(service, params, {
+        bytes, hash, filesCatalog, ownerRef, author, existingRef, createdFolders,
+      });
+    } catch (e) {
+      if (!isMissingService(e)) throw e;
+      if (isFolderFile || existingRef) {
+        throw new Error(
+          `HTTP-сервис ${service} в 1С не найден (404): расширение MCP_Файлы не установлено или не опубликовано. ` +
+            "Файлы папок и новые версии без него не пишутся." +
+            (createdFolders.length ? ` Папки уже созданы: ${createdFolders.join(", ")}.` : ""),
+        );
+      }
+      // Обычное вложение — пишем по-старому, как до сервиса.
+    }
+  } else if (existingRef) {
+    throw new Error("ONEC_FILES_SERVICE=off: новая версия файла пишется только через HTTP-сервис MCP_Файлы");
+  }
+
+  return await attachViaOData(params, { bytes, hash, base, ext, filesCatalog, ownerRef, author });
+}
+
+/** Запись через HTTP-сервис расширения: БСП, версия, том — как при ручной загрузке. */
+async function attachViaService(
+  service: string,
+  params: z.infer<typeof attachFileSchema>,
+  ctx: {
+    bytes: Buffer; hash: string; filesCatalog: string; ownerRef: string; author: string;
+    existingRef: string | null; createdFolders: string[];
+  },
+): Promise<string> {
+  const ownerType = ctx.filesCatalog === FOLDER_FILES ? FOLDERS : params.owner_type;
+  const body: Record<string, unknown> = {
+    owner_type: ownerType,
+    owner_ref: ctx.ownerRef,
+    file_name: params.file_name,
+    description: params.description ?? "",
+    author_ref: ctx.author,
+    content_base64: ctx.bytes.toString("base64"),
+  };
+  if (ctx.existingRef) {
+    body.file_ref = ctx.existingRef;
+    body.files_catalog = ctx.filesCatalog;
+  }
+
+  const res = unwrapWrite(await oneCServicePost(`${service}/add`, body)) as Record<string, unknown> | string | null;
+  const out = (typeof res === "string" ? JSON.parse(res) : res) as Record<string, unknown> | null;
+  if (!out || out.ok !== true) {
+    throw new Error(`1С не приняла файл: ${String(out?.error ?? "пустой ответ сервиса")}`);
+  }
+  const fileRef = String(out.file_ref);
+
+  // Папка внутри карточки вложений (folder) — сервис о ней не знает, переносим сами.
+  let folderKey: string | null = null;
+  if (ctx.filesCatalog !== FOLDER_FILES && !ctx.existingRef) {
+    folderKey = params.folder_ref_key ?? null;
+    if (!folderKey && params.folder) {
+      folderKey = await resolveFileFolder(ctx.filesCatalog, ctx.ownerRef, params.folder);
+    }
+    if (folderKey) {
+      await oneCPatch(buildKeyedPath(ctx.filesCatalog, fileRef, undefined, { $format: "json" }), { Parent_Key: folderKey });
+    }
+  }
+
+  return JSON.stringify({
+    ref_key: fileRef,
+    files_catalog: out.files_catalog ?? ctx.filesCatalog,
+    owner_ref_key: ctx.ownerRef,
+    file_name: params.file_name,
+    size: ctx.bytes.length,
+    hash: ctx.hash,
+    version_ref_key: out.version_ref || null,
+    version_number: out.version_number || null,
+    new_version: Boolean(ctx.existingRef),
+    storage_type: out.storage_type || null,
+    method: out.method ?? null,
+    folder_ref_key: folderKey,
+    created_folders: ctx.createdFolders,
+    via: "hs",
+  });
+}
+
+/** Прежняя запись прямо в ИБ по OData — когда расширения MCP_Файлы в базе нет. */
+async function attachViaOData(
+  params: z.infer<typeof attachFileSchema>,
+  ctx: { bytes: Buffer; hash: string; base: string; ext: string; filesCatalog: string; ownerRef: string; author: string },
+): Promise<string> {
+  const { bytes, hash, base, ext, filesCatalog, ownerRef, author } = ctx;
+  const base64 = bytes.toString("base64");
   const now = new Date();
 
   // 1. Двоичные данные. Такой же файл уже мог загружаться — тогда
@@ -278,7 +595,7 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
   // 2. Карточка файла.
   const card: Record<string, unknown> = {
     Description: base,
-    ВладелецФайла_Key: params.owner_ref_key,
+    ВладелецФайла_Key: ownerRef,
     Расширение: ext,
     Размер: String(bytes.length),
     ТипХраненияФайла: "ВИнформационнойБазе",
@@ -298,7 +615,7 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
   // руками — отдельным запросом, которого у вызывающего может и не быть.
   let folderKey: string | null = params.folder_ref_key ?? null;
   if (!folderKey && params.folder) {
-    folderKey = await resolveFileFolder(filesCatalog, params.owner_ref_key, params.folder);
+    folderKey = await resolveFileFolder(filesCatalog, ownerRef, params.folder);
   }
   if (folderKey) card.Parent_Key = folderKey;
 
@@ -328,7 +645,8 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
     storage_reused: reused,
     storage_type: "ВИнформационнойБазе",
     folder_ref_key: folderKey,
-    note: "Текст файла не извлечён и в том не перенесён — это делает 1С штатными средствами.",
+    via: "odata",
+    note: "Расширение MCP_Файлы в базе не найдено: файл записан прямо в ИБ, текст не извлечён и в том не перенесён.",
   });
 }
 
@@ -348,17 +666,17 @@ export async function handleListAttachedFiles(
   const filesCatalog = filesCatalogFor(params.owner_type);
   const result = (await oneCGet(
     buildODataPath(filesCatalog, {
-      $filter: `ВладелецФайла_Key eq guid'${params.owner_ref_key}' and DeletionMark eq false`,
+      $filter: `${ownerCondition(filesCatalog, params.owner_ref_key)} and DeletionMark eq false`,
       // Содержимое и извлечённый текст не тянем: они весят мегабайты и в
       // списке не нужны — за содержимым есть get_attached_file.
-      $select: "Ref_Key,Description,Расширение,Размер,ДатаСоздания,ТипХраненияФайла,ПутьКФайлу",
+      $select: listSelect(filesCatalog),
       $orderby: "ДатаСоздания desc",
       $top: String(params.top),
       $format: "json",
     }),
-  )) as { value?: unknown[] };
+  )) as { value?: Array<Record<string, unknown>> };
 
-  return JSON.stringify({ files: result?.value ?? [], files_catalog: filesCatalog });
+  return JSON.stringify({ files: (result?.value ?? []).map(normalizeCard), files_catalog: filesCatalog });
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -446,6 +764,32 @@ async function readFromVolume(card: Record<string, unknown>): Promise<string> {
   });
 }
 
+/**
+ * Содержимое через HTTP-сервис MCP_Файлы — запасной путь, когда том к нам не
+ * смонтирован. null — сервиса нет или он не отдал файл; тогда в ответе остаётся
+ * пояснение от чтения тома.
+ */
+async function contentViaService(
+  filesCatalog: string,
+  refKey: string,
+): Promise<Record<string, unknown> | null> {
+  const service = filesService();
+  if (!service) return null;
+  const q = new URLSearchParams({ catalog: filesCatalog, ref: refKey }).toString();
+  const res = (await oneCGet(`${service}/content?${q}`, { timeout: 120_000 }).catch(() => null)) as
+    | Record<string, unknown>
+    | null;
+  if (!res || res.ok !== true || typeof res.content_base64 !== "string") return null;
+  const bytes = Buffer.from(res.content_base64, "base64");
+  if (bytes.length > MAX_BYTES) return null;
+  return {
+    storage: "hs",
+    size_on_disk: bytes.length,
+    hash: createHash("sha256").update(bytes).digest("base64"),
+    content_base64: res.content_base64,
+  };
+}
+
 export const getAttachedFileSchema = z.object({
   owner_type: ownerTypeSchema,
   ref_key: refKeySchema.describe("Ref_Key карточки файла"),
@@ -457,17 +801,45 @@ export async function handleGetAttachedFile(
   const filesCatalog = filesCatalogFor(params.owner_type);
   const card = (await oneCGet(
     buildKeyedPath(filesCatalog, params.ref_key, undefined, {
-      $select: "Ref_Key,Description,Расширение,Размер,ТипХраненияФайла,ПутьКФайлу,Том_Key",
+      $select:
+        "Ref_Key,Description,Расширение,Размер,ТипХраненияФайла,ПутьКФайлу,Том_Key" +
+        (filesCatalog === FOLDER_FILES ? ",ТекущаяВерсия_Key" : ""),
       $format: "json",
     }),
   )) as Record<string, unknown>;
 
+  // Файл папки: байты у текущей версии, а не у карточки. Читаем версию тем же
+  // путём и отдаём под видом карточки, добавив ссылку на версию.
+  if (filesCatalog === FOLDER_FILES) {
+    const versionRef = typeof card?.ТекущаяВерсия_Key === "string" ? card.ТекущаяВерсия_Key : "";
+    if (!versionRef || versionRef === EMPTY_REF) {
+      return JSON.stringify({ ...card, content_base64: null, error: "У файла нет текущей версии — содержимого нет." });
+    }
+    const version = JSON.parse(
+      await handleGetAttachedFile({ owner_type: "Catalog_ВерсииФайлов", ref_key: versionRef }),
+    ) as Record<string, unknown>;
+    if (!version.content_base64) {
+      const viaService = await contentViaService(FOLDER_FILES, params.ref_key);
+      if (viaService) return JSON.stringify({ ...card, version_ref_key: versionRef, ...viaService });
+    }
+    // Имя и ключ оставляем от карточки: по ним файл ищут и выгружают.
+    const data: Record<string, unknown> = { ...version };
+    delete data.Ref_Key;
+    delete data.Description;
+    return JSON.stringify({ ...card, version_ref_key: versionRef, ...data });
+  }
+
   // Файл в томе на диске сервера 1С. По OData байты недоступны в принципе,
   // поэтому читаем их с диска — если том смонтирован к нам (ONEC_FILE_VOLUMES).
-  // Без монтирования отвечаем прямо, что содержимое недоступно: пустой ответ
-  // выглядел бы как «файл пустой».
+  // Не смонтирован — спрашиваем HTTP-сервис MCP_Файлы. Нет и его — отвечаем
+  // прямо, что содержимое недоступно: пустой ответ выглядел бы как «файл пустой».
   if (card?.ТипХраненияФайла === "ВТомахНаДиске") {
-    return await readFromVolume(card);
+    const fromDisk = await readFromVolume(card);
+    if (filesCatalog !== "Catalog_ВерсииФайлов" && JSON.parse(fromDisk).content_base64 === null) {
+      const viaService = await contentViaService(filesCatalog, params.ref_key);
+      if (viaService) return JSON.stringify({ ...card, ...viaService });
+    }
+    return fromDisk;
   }
 
   const link = (await oneCGet(
@@ -570,6 +942,17 @@ export const findAttachedFilesSchema = z.object({
   counterparty_ref: refKeySchema
     .optional()
     .describe("Оставить только файлы, чей владелец привязан к этому контрагенту. Включает resolve_owner."),
+  folder_ref: refKeySchema
+    .optional()
+    .describe("Папка раздела «Файлы» (Catalog_ПапкиФайлов): искать только в ней. Включает owner_types = [Catalog_ПапкиФайлов]."),
+  folder_path: z
+    .string()
+    .optional()
+    .describe("То же по пути от корня «Файлов», например «Декларации соответствия/Haide Packaging»"),
+  recursive: z
+    .boolean()
+    .default(true)
+    .describe("С folder_ref/folder_path — вместе с подпапками (по умолчанию да)"),
 });
 
 /** «2026-07-01» → «2026-07-01T00:00:00»; с временем — как есть. */
@@ -582,10 +965,39 @@ function asODataDateTime(value: string, endOfDay = false): string {
 export async function handleFindAttachedFiles(
   params: z.infer<typeof findAttachedFilesSchema>,
 ): Promise<string> {
-  const ownerTypes = params.owner_types?.length ? params.owner_types : COMMERCIAL_OWNER_TYPES;
+  // Отбор по папке раздела «Файлы»: владелец файла — сама папка, поэтому
+  // подпапки разворачиваем в список владельцев.
+  let folderScope: Set<string> | null = null;
+  let folderPathByRef = new Map<string, string>();
+  const wantsFolders =
+    Boolean(params.folder_ref || params.folder_path) || Boolean(params.owner_types?.includes(FOLDERS));
+  if (wantsFolders) {
+    const folders = await loadFolders();
+    folderPathByRef = folderPaths(folders);
+    if (params.folder_ref || params.folder_path) {
+      const root = params.folder_ref
+        ?? (await resolveFolderPath(params.folder_path as string, { create: false, author: "" })).ref;
+      folderScope = new Set([root]);
+      if (params.recursive ?? true) {
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const f of folders) {
+            if (!folderScope.has(f.Ref_Key) && folderScope.has(f.Parent_Key)) {
+              folderScope.add(f.Ref_Key);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const ownerTypes = folderScope
+    ? [FOLDERS]
+    : params.owner_types?.length ? params.owner_types : COMMERCIAL_OWNER_TYPES;
 
   const conditions: string[] = [];
-  if (params.owner_ref) conditions.push(`ВладелецФайла_Key eq guid'${params.owner_ref}'`);
   if (params.created_from)
     conditions.push(`ДатаСоздания ge datetime'${asODataDateTime(params.created_from)}'`);
   if (params.created_to)
@@ -594,9 +1006,28 @@ export async function handleFindAttachedFiles(
     conditions.push(`Расширение eq '${escapeODataString(params.extension.replace(/^\./, ""))}'`);
   if (params.name_contains)
     conditions.push(`substringof('${escapeODataString(params.name_contains)}',Description)`);
-  // Папки внутри каталога файлов — это группы, а не файлы.
-  conditions.push("IsFolder eq false");
   const filter = conditions.join(" and ");
+
+  /**
+   * Отборы одного каталога. У Catalog_Файлы нет групп (IsFolder) и владелец
+   * составной; список папок режем на куски, чтобы $filter не разрастался.
+   */
+  const filtersFor = (filesCatalog: string): string[] => {
+    const own = [...conditions];
+    if (filesCatalog !== FOLDER_FILES) own.push("IsFolder eq false"); // папки внутри каталога — группы, не файлы
+    if (filesCatalog === FOLDER_FILES) own.push("DeletionMark eq false");
+    if (filesCatalog === FOLDER_FILES && folderScope) {
+      const refs = [...folderScope];
+      const out: string[] = [];
+      for (let i = 0; i < refs.length; i += 15) {
+        const any = refs.slice(i, i + 15).map((r) => ownerCondition(FOLDER_FILES, r)).join(" or ");
+        out.push([...own, `(${any})`].join(" and "));
+      }
+      return out;
+    }
+    if (params.owner_ref) own.push(ownerCondition(filesCatalog, params.owner_ref));
+    return [own.join(" and ")];
+  };
 
   // Каталог может не существовать (не у всякого владельца заведены файлы) или
   // не поддерживать отбор. Такой каталог пропускаем с пометкой, но не роняем
@@ -610,18 +1041,31 @@ export async function handleFindAttachedFiles(
         return { ownerType, error: e instanceof Error ? e.message : String(e), files: [] };
       }
       try {
-        const res = (await oneCGet(
-          buildODataPath(filesCatalog, {
-            $filter: filter,
-            $select:
-              "Ref_Key,Description,Расширение,Размер,ДатаСоздания,ТипХраненияФайла," +
-              "ВладелецФайла_Key,ПутьКФайлу,Том_Key",
-            $orderby: "ДатаСоздания desc",
-            $top: String(params.top_per_catalog),
-            $format: "json",
-          }),
-        )) as { value?: Array<Record<string, unknown>> };
-        const files = (res?.value ?? []).map((f) => ({ ...f, owner_type: ownerType, files_catalog: filesCatalog }));
+        const files: Array<Record<string, unknown>> = [];
+        for (const f of filtersFor(filesCatalog)) {
+          const res = (await oneCGet(
+            buildODataPath(filesCatalog, {
+              $filter: f,
+              $select: listSelect(filesCatalog),
+              $orderby: "ДатаСоздания desc",
+              $top: String(params.top_per_catalog),
+              $format: "json",
+            }),
+          )) as { value?: Array<Record<string, unknown>> };
+          for (const raw of res?.value ?? []) {
+            const card = normalizeCard(raw);
+            const folder =
+              filesCatalog === FOLDER_FILES && typeof card.ВладелецФайла_Key === "string"
+                ? folderPathByRef.get(card.ВладелецФайла_Key)
+                : undefined;
+            files.push({
+              ...card,
+              owner_type: ownerType,
+              files_catalog: filesCatalog,
+              ...(folder !== undefined ? { folder_path: folder } : {}),
+            });
+          }
+        }
         return { ownerType, files };
       } catch (e) {
         return { ownerType, error: e instanceof Error ? e.message : String(e), files: [] };
@@ -833,6 +1277,71 @@ async function resolveOwners(
   }
 
   return resolved;
+}
+
+// ──────────────────────────────────────────────────────────────
+// list_file_folders
+// ──────────────────────────────────────────────────────────────
+
+export const listFileFoldersSchema = z.object({
+  root_path: z.string().optional().describe("Показать только эту ветку, путь от корня «Файлов»"),
+  include_deleted: z.boolean().default(false).describe("Показывать папки, помеченные на удаление"),
+});
+
+/**
+ * Дерево папок раздела «Файлы» плиткой: у каждой папки полный путь, родитель и
+ * число файлов в ней самой (без подпапок) и вместе с подпапками.
+ */
+export async function handleListFileFolders(
+  params: z.infer<typeof listFileFoldersSchema>,
+): Promise<string> {
+  const all = await loadFolders();
+  const paths = folderPaths(all);
+
+  // Файлов в разделе единицы-сотни — считаем у себя одним запросом.
+  const files = (await oneCGet(
+    buildODataPath(FOLDER_FILES, {
+      $filter: "DeletionMark eq false",
+      $select: "ВладелецФайла,ВладелецФайла_Type",
+      $top: "5000",
+      $format: "json",
+    }),
+  )) as { value?: Array<{ ВладелецФайла?: string; ВладелецФайла_Type?: string }> };
+  const own = new Map<string, number>();
+  for (const f of files?.value ?? []) {
+    if (!f.ВладелецФайла || !String(f.ВладелецФайла_Type ?? "").endsWith(FOLDERS)) continue;
+    own.set(f.ВладелецФайла, (own.get(f.ВладелецФайла) ?? 0) + 1);
+  }
+
+  const total = new Map<string, number>();
+  for (const f of all) {
+    let ref: string | undefined = f.Ref_Key;
+    const n = own.get(f.Ref_Key) ?? 0;
+    for (let depth = 0; ref && ref !== EMPTY_REF && depth < 50; depth++) {
+      total.set(ref, (total.get(ref) ?? 0) + n);
+      ref = all.find((x) => x.Ref_Key === ref)?.Parent_Key;
+    }
+  }
+
+  let rows = all
+    .filter((f) => params.include_deleted || !f.DeletionMark)
+    .map((f) => ({
+      ref_key: f.Ref_Key,
+      name: f.Description,
+      path: paths.get(f.Ref_Key) ?? f.Description,
+      parent_ref_key: f.Parent_Key && f.Parent_Key !== EMPTY_REF ? f.Parent_Key : null,
+      deletion_mark: f.DeletionMark,
+      files: own.get(f.Ref_Key) ?? 0,
+      files_with_subfolders: total.get(f.Ref_Key) ?? 0,
+    }));
+
+  if (params.root_path) {
+    const root = splitFolderPath(params.root_path).join("/").toLowerCase();
+    rows = rows.filter((r) => r.path.toLowerCase() === root || r.path.toLowerCase().startsWith(root + "/"));
+  }
+  rows.sort((a, b) => a.path.localeCompare(b.path, "ru"));
+
+  return JSON.stringify({ total: rows.length, folders: rows });
 }
 
 // ──────────────────────────────────────────────────────────────

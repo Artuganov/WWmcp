@@ -1,5 +1,27 @@
 # Changelog
 
+## 4.12.0
+
+### Minor Changes
+
+- Раздел «Файлы»: папки `Catalog_ПапкиФайлов` и файлы `Catalog_Файлы` с версиями.
+
+  `attach_file` пишет через HTTP-сервис расширения `MCP_Файлы` (`/hs/mcpfiles/add`), то
+  есть штатным БСП: файл ложится в том, у файла папки появляется версия и
+  `ТекущаяВерсия`. Новые параметры `folder_path` (недостающие папки создаются,
+  `create_folders=false` — ошибка) и `on_conflict` (`error` по умолчанию для папок,
+  `new_version`, `skip`). Нет расширения (404) — обычные вложения пишутся по-старому
+  в ИБ, файлы папок не пишутся.
+
+  `list_attached_files` / `get_attached_file` / `find_attached_files` /
+  `export_attached_files` понимают `owner_type = Catalog_ПапкиФайлов`; содержимое
+  отдаётся по текущей версии, из тома — с диска или через `/hs/mcpfiles/content`.
+  У `find_attached_files` отбор `folder_ref` / `folder_path` с подпапками. Новый
+  инструмент `list_file_folders` — дерево папок со счётчиками файлов.
+
+  Попутно: счётчики инструментов в тестах и `server.json` приведены к факту
+  (они отстали ещё на 4.6–4.11), убран лишний `+` в описании `export_attached_files`.
+
 ## 4.11.1
 
 ### Patch Changes
