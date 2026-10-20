@@ -211,7 +211,7 @@ export const attachFileSchema = z.object({
   ),
   folder: z.string().optional().describe(
     "Имя папки в карточке файлов владельца, например «Черновик». Папка должна уже существовать. " +
-    "Не для раздела «Файлы» — там folder_path.",
+    "В разделе «Файлы» (owner_type = Catalog_ПапкиФайлов) работает как folder_path.",
   ),
   folder_ref_key: refKeySchema.optional().describe(
     "Ref_Key папки — когда известен точно; тогда folder не нужен.",
@@ -409,6 +409,11 @@ export async function handleAttachFile(params: z.infer<typeof attachFileSchema>)
   const filesCatalog = filesCatalogFor(params.owner_type);
   const isFolderFile = filesCatalog === FOLDER_FILES;
   const service = filesService();
+  // В разделе «Файлы» folder — то же, что folder_path. Раньше молча игнорировался,
+  // и файл ложился в корень папки владельца (клиенты со старой схемой знают только folder).
+  if (isFolderFile && params.folder && !params.folder_path) {
+    params = { ...params, folder_path: params.folder };
+  }
   if (params.folder_path && !isFolderFile) {
     throw new Error("folder_path — только для owner_type = Catalog_ПапкиФайлов; для папок карточки вложений есть folder");
   }
