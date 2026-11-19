@@ -17,7 +17,7 @@ const TOOL_NAMES = new Set([
   "list_entities", "get_document_by_number", "get_metadata", "describe_entity",
   "get_catalogs", "create_catalog_item", "update_catalog_item",
   "get_documents", "create_document", "update_document", "post_document",
-  "unpost_document", "delete_document", "get_document_lines",
+  "unpost_document", "delete_document", "get_document_lines", "send_rfq",
   "get_register", "write_information_register", "get_accumulation_balance",
   "get_report", "odata_query", "get_constant", "set_constant",
   "get_accounting_register", "get_accounting_balance", "get_config_preset",

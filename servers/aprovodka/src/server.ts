@@ -38,6 +38,7 @@ import {
   getAccumulationBalanceSchema, handleGetAccumulationBalance,
 } from "./tools/registers.js";
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
+import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import { odataQuerySchema, handleODataQuery } from "./tools/odata-query.js";
 import {
   listEntitiesSchema, handleListEntities,
@@ -129,7 +130,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 7,   // get/create/update + post/unpost/delete + get_document_lines
+  documents: 8,   // get/create/update + post/unpost/delete + get_document_lines + send_rfq
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 1,     // get_report
   odata: 1,       // odata_query
@@ -147,7 +148,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 5,  // create/update/post/unpost/delete_document
+  documents: 6,  // create/update/post/unpost/delete_document + send_rfq
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -374,6 +375,19 @@ export function createServer(): McpServer {
       getDocumentLinesSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleGetDocumentLines(params) }],
+      })),
+    );
+    writeTool(
+      "send_rfq",
+      "Отправить запрос КП поставщикам (Document_ЗапросКоммерческихПредложенийПоставщиков) — как кнопка формы " +
+      "«Письма участникам» → «Отправить»: портал, письмо по шаблону запроса с тегом [RfQ #EX00-…], статусы. " +
+      "Проведение по OData рассылку НЕ запускает — нужен этот инструмент. Запрос должен быть проведён. " +
+      "recipients — RFQ_ИдентификаторПолучателя строк (пусто — всем, кому ещё не отправлено; повторно не шлёт). " +
+      "dry_run=true — ничего не отправлять, показать would_send и статусы. Ответ — статус, дата отправки и " +
+      "ошибка по каждому получателю.",
+      sendRfqSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleSendRfq(params) }],
       })),
     );
   }
