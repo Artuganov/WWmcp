@@ -39,6 +39,10 @@ import {
 } from "./tools/registers.js";
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
+import {
+  appendDocumentLinesSchema, handleAppendDocumentLines,
+  replaceDocumentLinesSchema, handleReplaceDocumentLines,
+} from "./tools/document-lines.js";
 import { odataQuerySchema, handleODataQuery } from "./tools/odata-query.js";
 import {
   listEntitiesSchema, handleListEntities,
@@ -130,7 +134,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 8,   // get/create/update + post/unpost/delete + get_document_lines + send_rfq
+  documents: 10,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 1,     // get_report
   odata: 1,       // odata_query
@@ -148,7 +152,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 6,  // create/update/post/unpost/delete_document + send_rfq
+  documents: 8,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -364,6 +368,29 @@ export function createServer(): McpServer {
       deleteDocumentSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleDeleteDocument(params) }],
+      })),
+    );
+
+    writeTool(
+      "append_document_lines",
+      "Добавить строки в КОНЕЦ табличной части документа, не трогая существующие (порции больших таблиц). " +
+      "Сервер читает текущую таблицу, склеивает и пишет одним PATCH — при ошибке таблица остаётся прежней. " +
+      "Строки — lines, lines_url (JSON) или upload_token insider. Ответ короткий: строк до/после, СуммаДокумента, " +
+      "DataVersion. Не проводит.",
+      appendDocumentLinesSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleAppendDocumentLines(params) }],
+      })),
+    );
+
+    writeTool(
+      "replace_document_lines",
+      "Заменить строки табличной части начиная с from_line (номер строки с 1), остальные строки не трогаются; " +
+      "новых больше, чем до конца таблицы, — лишние добавляются; truncate_after=true — хвост после заменённых удаляется. " +
+      "Одним PATCH, при ошибке таблица остаётся прежней. Строки — lines, lines_url или upload_token. Не проводит.",
+      replaceDocumentLinesSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleReplaceDocumentLines(params) }],
       })),
     );
 

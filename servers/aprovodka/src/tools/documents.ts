@@ -6,6 +6,7 @@ import {
 import { refKeySchema, normaliseEntity } from "../validation.js";
 import { isSafetyEnvelope } from "../lib/write-safety.js";
 import { buildQuery, pageJson } from "../lib/paging.js";
+import { resolveJson, jsonSourceFields, documentSummary, tablesInBody } from "./document-lines.js";
 
 export const getDocumentsSchema = z.object({
   document_type: z.string().describe("Тип документа — с префиксом Document_ или без него (Document_РеализацияТоваровУслуг / РеализацияТоваровУслуг)"),
@@ -23,27 +24,54 @@ export async function handleGetDocuments(params: z.infer<typeof getDocumentsSche
   return pageJson(result, params.top, params.skip);
 }
 
+// 10467 (26.11.2026): данные можно передать ссылкой (data_url) или upload_token insider — для больших табличных
+// частей, которые не помещаются в аргументы вызова. Тело уходит в 1С как есть. short_response — вместо всего документа
+// короткая сводка (строки табличных частей, СуммаДокумента, DataVersion); по умолчанию — когда данные из файла.
+const dataSourceFields = {
+  data_url: z.string().url().optional().describe("Ссылка на JSON с данными документа — сервер скачает сам (вместо data)"),
+  ...jsonSourceFields,
+  short_response: z.boolean().optional().describe(
+    "Короткий ответ: число строк табличных частей, СуммаДокумента, DataVersion — без всего документа. " +
+    "По умолчанию — да, если данные переданы ссылкой/upload_token.",
+  ),
+};
+
 export const createDocumentSchema = z.object({
   document_type: z.string().describe("Тип документа — с префиксом Document_ или без него (Document_РеализацияТоваровУслуг / РеализацияТоваровУслуг)"),
-  data: z.record(z.string(), z.unknown()).describe("Данные документа в формате JSON"),
+  data: z.record(z.string(), z.unknown()).optional().describe("Данные документа в формате JSON (или data_url / upload_token)"),
+  ...dataSourceFields,
 });
 
 export async function handleCreateDocument(params: z.infer<typeof createDocumentSchema>): Promise<string> {
-  const path = buildODataPath(normaliseEntity("Document_", params.document_type), { $format: "json" });
-  const result = await oneCPost(path, params.data);
-  return JSON.stringify(result);
+  const entity = normaliseEntity("Document_", params.document_type);
+  const body = await resolveJson(params.data, params.data_url, params.upload_token, "Данные документа");
+  const path = buildODataPath(entity, { $format: "json" });
+  const result = await oneCPost(path, body);
+  const short = params.short_response ?? (params.data === undefined);
+  if (!short || isSafetyEnvelope(result)) return JSON.stringify(result);
+  const ref = (result as Record<string, unknown>)?.["Ref_Key"];
+  if (typeof ref !== "string") return JSON.stringify(result);
+  return JSON.stringify(await documentSummary(entity, ref, tablesInBody(body)));
 }
 
 export const updateDocumentSchema = z.object({
   document_type: z.string().describe("Тип документа — с префиксом Document_ или без него"),
   ref_key: refKeySchema.describe("Ref_Key документа (GUID)"),
-  data: z.record(z.string(), z.unknown()).describe("Обновляемые поля"),
+  data: z.record(z.string(), z.unknown()).optional().describe(
+    "Обновляемые поля (или data_url / upload_token). Табличная часть в data заменяется ЦЕЛИКОМ — для порций " +
+    "строк есть append_document_lines / replace_document_lines.",
+  ),
+  ...dataSourceFields,
 });
 
 export async function handleUpdateDocument(params: z.infer<typeof updateDocumentSchema>): Promise<string> {
-  const path = buildKeyedPath(normaliseEntity("Document_", params.document_type), params.ref_key, undefined, { $format: "json" });
-  const result = await oneCPatch(path, params.data);
-  return JSON.stringify(result);
+  const entity = normaliseEntity("Document_", params.document_type);
+  const body = await resolveJson(params.data, params.data_url, params.upload_token, "Данные документа");
+  const path = buildKeyedPath(entity, params.ref_key, undefined, { $format: "json" });
+  const result = await oneCPatch(path, body);
+  const short = params.short_response ?? (params.data === undefined);
+  if (!short || isSafetyEnvelope(result)) return JSON.stringify(result);
+  return JSON.stringify(await documentSummary(entity, params.ref_key, tablesInBody(body)));
 }
 
 // ──────────────────────────────────────────────────────────────
