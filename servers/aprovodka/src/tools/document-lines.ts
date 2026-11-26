@@ -79,8 +79,8 @@ function asLines(v: unknown, what: string): Record<string, unknown>[] {
 /** Короткая сводка документа после записи: строки табличных частей, СуммаДокумента, DataVersion. */
 export async function documentSummary(entity: string, refKey: string, tables: string[]): Promise<Record<string, unknown>> {
   const select = ["Ref_Key", "DataVersion", "Number", "Posted", ...tables].join(",");
+  // табличные части приходят массивами в $select; $expand для них 1С не поддерживает (HTTP 501)
   const query: Record<string, string> = { $format: "json", $select: select };
-  if (tables.length) query.$expand = tables.join(",");
   const doc = await oneCGet(buildKeyedPath(entity, refKey, undefined, query)) as Record<string, unknown>;
   let sum: unknown = null;
   try {
@@ -110,7 +110,7 @@ export function tablesInBody(body: unknown): string[] {
 
 async function readTable(entity: string, refKey: string, table: string): Promise<{ lines: Record<string, unknown>[]; version: unknown }> {
   const doc = await oneCGet(buildKeyedPath(entity, refKey, undefined, {
-    $format: "json", $select: `DataVersion,Posted,${table}`, $expand: table,
+    $format: "json", $select: `DataVersion,Posted,${table}`,
   })) as Record<string, unknown>;
   const cur = doc[table];
   if (!Array.isArray(cur)) throw new Error(`У документа нет табличной части «${table}» (проверьте имя через describe_entity)`);
