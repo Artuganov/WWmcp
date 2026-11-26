@@ -55,9 +55,12 @@ export async function resolveJson(inline: unknown, url: string | undefined, toke
   return fetchJson(`${INSIDER_URL}/api/mcp/upload-content?token=${encodeURIComponent(token as string)}`, what);
 }
 
-/** Строка табличной части для PATCH: без служебных полей OData и ссылки на владельца. */
-function cleanLine(line: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+/**
+ * Строка табличной части для PATCH: без служебных полей OData и ссылки на владельца, LineNumber — заново по порядку.
+ * Без LineNumber 1С отвечает «Internal error» (HTTP 500) — проверено на «Таможенной декларации (импорт)», 26.11.2026.
+ */
+function cleanLine(line: Record<string, unknown>, index: number): Record<string, unknown> {
+  const out: Record<string, unknown> = { LineNumber: String(index + 1) };
   for (const [k, v] of Object.entries(line)) {
     if (k === "Ref_Key" || k.includes("@") || k === "LineNumber") continue;
     out[k] = v;
@@ -124,7 +127,7 @@ async function writeTable(entity: string, refKey: string, table: string, lines: 
   if (now["DataVersion"] !== version) {
     throw new Error("Документ изменился, пока готовилась запись (DataVersion другой) — повторите вызов");
   }
-  return oneCPatch(buildKeyedPath(entity, refKey, undefined, { $format: "json" }), { [table]: lines.map(cleanLine) });
+  return oneCPatch(buildKeyedPath(entity, refKey, undefined, { $format: "json" }), { [table]: lines.map((l, i) => cleanLine(l, i)) });
 }
 
 const linesCommon = {
