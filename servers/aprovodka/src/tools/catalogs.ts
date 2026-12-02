@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { oneCGet, oneCPost, oneCPatch, buildODataPath, buildKeyedPath } from "../client.js";
-import { refKeySchema, normaliseEntity } from "../validation.js";
+import { refKeySchema, normaliseReferenceEntity } from "../validation.js";
 import { buildQuery, pageJson } from "../lib/paging.js";
 
 export const getCatalogsSchema = z.object({
-  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него (Catalog_Номенклатура / Номенклатура)"),
+  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него (Catalog_Номенклатура / Номенклатура); план видов характеристик / счетов — с полным префиксом (ChartOfCharacteristicTypes_СтатьиРасходов)"),
   filter: z.string().optional().describe("OData $filter (например, Description eq 'Молоко')"),
   select: z.string().optional().describe("OData $select (например, Ref_Key,Description)"),
   top: z.number().int().min(1).max(1000).default(100).describe("Количество записей ($top)"),
@@ -14,7 +14,7 @@ export const getCatalogsSchema = z.object({
 
 export async function handleGetCatalogs(params: z.infer<typeof getCatalogsSchema>): Promise<string> {
   const query = buildQuery(params);
-  const path = buildODataPath(normaliseEntity("Catalog_", params.catalog_name), query);
+  const path = buildODataPath(normaliseReferenceEntity(params.catalog_name), query);
   const result = await oneCGet(path);
   return pageJson(result, params.top, params.skip);
 }
@@ -24,12 +24,12 @@ export async function handleGetCatalogs(params: z.infer<typeof getCatalogsSchema
 // ──────────────────────────────────────────────────────────────
 
 export const createCatalogItemSchema = z.object({
-  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него (Catalog_Номенклатура / Номенклатура)"),
+  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него (Catalog_Номенклатура / Номенклатура); план видов характеристик / счетов — с полным префиксом (ChartOfCharacteristicTypes_СтатьиРасходов)"),
   data: z.record(z.string(), z.unknown()).describe("Поля нового элемента в формате JSON (например, {\"Description\":\"Молоко\"})"),
 });
 
 export async function handleCreateCatalogItem(params: z.infer<typeof createCatalogItemSchema>): Promise<string> {
-  const path = buildODataPath(normaliseEntity("Catalog_", params.catalog_name), { $format: "json" });
+  const path = buildODataPath(normaliseReferenceEntity(params.catalog_name), { $format: "json" });
   const result = await oneCPost(path, params.data);
   return JSON.stringify(result);
 }
@@ -39,13 +39,13 @@ export async function handleCreateCatalogItem(params: z.infer<typeof createCatal
 // ──────────────────────────────────────────────────────────────
 
 export const updateCatalogItemSchema = z.object({
-  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него"),
+  catalog_name: z.string().describe("Имя справочника — с префиксом Catalog_ или без него; план видов характеристик / счетов — с полным префиксом (ChartOfCharacteristicTypes_СтатьиРасходов)"),
   ref_key: refKeySchema.describe("Ref_Key элемента (GUID)"),
   data: z.record(z.string(), z.unknown()).describe("Обновляемые поля"),
 });
 
 export async function handleUpdateCatalogItem(params: z.infer<typeof updateCatalogItemSchema>): Promise<string> {
-  const path = buildKeyedPath(normaliseEntity("Catalog_", params.catalog_name), params.ref_key, undefined, { $format: "json" });
+  const path = buildKeyedPath(normaliseReferenceEntity(params.catalog_name), params.ref_key, undefined, { $format: "json" });
   const result = await oneCPatch(path, params.data);
   return JSON.stringify(result);
 }

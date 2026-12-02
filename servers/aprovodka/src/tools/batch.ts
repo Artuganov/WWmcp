@@ -22,7 +22,7 @@
 
 import { z } from "zod";
 import { oneCGet, oneCPost, oneCPatch, buildODataPath, buildKeyedPath } from "../client.js";
-import { normaliseEntity } from "../validation.js";
+import { normaliseEntity, normaliseReferenceEntity } from "../validation.js";
 import { buildQuery, toPage, stringifyCapped } from "../lib/paging.js";
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -202,7 +202,7 @@ export async function handleBatchUpdateCatalogItems(
       // buildKeyedPath (not buildODataPath) so the (guid'…') tuple stays
       // structural — buildODataPath would percent-encode it — and the GUID
       // is validated per-item (a bad key fails just that item, not the batch).
-      const path = buildKeyedPath(normaliseEntity("Catalog_", params.catalog_name), u.ref_key, undefined, { $format: "json" });
+      const path = buildKeyedPath(normaliseReferenceEntity(params.catalog_name), u.ref_key, undefined, { $format: "json" });
       return oneCPatch(path, u.data);
     },
   );

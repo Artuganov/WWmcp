@@ -682,6 +682,20 @@ describe("entity name symmetry (normaliseEntity)", () => {
     expect(fetchMock.mock.calls[0][0]).not.toContain("Document_Document_");
   });
 
+  it("chart of characteristic types keeps its prefix in catalog tools (update_catalog_item)", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okJson({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await handleUpdateCatalogItem({
+      catalog_name: "ChartOfCharacteristicTypes_СтатьиРасходов",
+      ref_key: "a3f9c64c-5e7b-11f1-9c84-12697d504859",
+      data: { Description: "x" },
+    });
+    const url = decodeURIComponent(fetchMock.mock.calls[0][0]);
+    expect(url).toContain("ChartOfCharacteristicTypes_СтатьиРасходов(guid'a3f9c64c-5e7b-11f1-9c84-12697d504859')");
+    expect(url).not.toContain("Catalog_ChartOfCharacteristicTypes_");
+  });
+
   it("handleGetRegister throws when register_name contradicts register_type", async () => {
     await expect(
       handleGetRegister({

@@ -58,6 +58,18 @@ export function normaliseEntity(prefix: string, name: string): string {
 }
 
 /**
+ * Ссылочные объекты, которые правятся инструментами справочников: справочники, планы видов характеристик
+ * (статьи расходов/доходов), планы счетов, планы видов расчёта, планы обмена. Имя с таким префиксом
+ * оставляем как есть, без префикса — считаем справочником. Раньше любое имя без `Catalog_` получало
+ * `Catalog_` — `ChartOfCharacteristicTypes_СтатьиРасходов` превращался в несуществующую сущность («Ресурс не найден»).
+ */
+export const REFERENCE_PREFIXES = ["Catalog_", "ChartOfCharacteristicTypes_", "ChartOfAccounts_", "ChartOfCalculationTypes_", "ExchangePlan_"] as const;
+
+export function normaliseReferenceEntity(name: string): string {
+  return REFERENCE_PREFIXES.some((p) => name.startsWith(p)) ? name : "Catalog_" + name;
+}
+
+/**
  * То же для регистров, где вид задаётся отдельным аргументом-перечислением.
  *
  * Два источника истины могут противоречить друг другу (`register_type` говорит
