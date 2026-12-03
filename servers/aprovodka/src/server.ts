@@ -40,6 +40,10 @@ import {
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
+  fillPurchaseByDocumentsSchema, handleFillPurchaseByDocuments,
+  fillCustomsDeclarationSchema, handleFillCustomsDeclaration,
+} from "./tools/lpz-fill.js";
+import {
   appendDocumentLinesSchema, handleAppendDocumentLines,
   replaceDocumentLinesSchema, handleReplaceDocumentLines,
 } from "./tools/document-lines.js";
@@ -134,7 +138,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 10,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines
+  documents: 12,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 1,     // get_report
   odata: 1,       // odata_query
@@ -152,7 +156,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 8,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines
+  documents: 10,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_*
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -415,6 +419,32 @@ export function createServer(): McpServer {
       sendRfqSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleSendRfq(params) }],
+      })),
+    );
+    writeTool(
+      "fill_purchase_by_documents",
+      "Кнопка «Заполнить по документам» импортного приобретения (Document_ПриобретениеТоваровУслуг) — тот же код, что в " +
+      "форме 1С: разбор прикреплённых инвойсов/спецификаций, подбор строк открытых заказов поставщику. mode=preview — " +
+      "ничего не пишет; mode=fill — заполняет товары и записывает черновик (без проведения; проведённый не трогает). " +
+      "Разбор файлов идёт до 5 минут: если ответ state=running — повторите вызов с job_id. Ответ: ошибка 1С полным " +
+      "текстом, итоги (инвойс/документ/разница), несопоставленные, «не поставлено», протокол; detail=full — все строки.",
+      fillPurchaseByDocumentsSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleFillPurchaseByDocuments(params) }],
+      })),
+    );
+    writeTool(
+      "fill_customs_declaration",
+      "Кнопка «Заполнить ГТД» импортного приобретения — тот же код, что в форме 1С: находит выпущенную ДТ в insider по " +
+      "инвойсу (или dt_number), проверяет принадлежность, разносит строки приобретения по товарам ДТ, считает 4 " +
+      "контрольных равенства (разделы = товары ДТ; каждая строка в одном разделе; сумма строк раздела = графа 42; " +
+      "сбор+пошлина+АД+НДС = платежи ДТ). mode=preview — ничего не пишет; check — запись с откатом транзакции + проверка " +
+      "заполнения; write — создаёт/перезаполняет НЕПРОВЕДЁННУЮ «Таможенную декларацию (импорт)» (проведённую не меняет, " +
+      "вторую не создаёт), прикладывает файлы ДТ и протокол. Предупреждения/нарушенные равенства блокируют write без " +
+      "force=true. Ответ: ошибка 1С полным текстом, Контроль, Предупреждения, Несопоставленные, протокол, declaration_ref.",
+      fillCustomsDeclarationSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleFillCustomsDeclaration(params) }],
       })),
     );
   }
