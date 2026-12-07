@@ -1,0 +1,448 @@
+/**
+ * Журнал аудита ВСЕХ вызовов инструментов (insider 10506, этап 1).
+ *
+ * write-safety.ts пишет только события записи (attempt / executed / preview …) и не
+ * знает, кто вызвал. Здесь — обёртка над каждым tools/call: одна строка `kind: "call"`
+ * на вызов (кто, клиент, инструмент, аргументы без секретов, статус, длительность,
+ * размер ответа, что записано в 1С). События write-safety ложатся в тот же файл
+ * (`kind: "write_event"`) с тем же request_id — цепочка preview → approved → executed
+ * восстанавливается фильтром по request_id / op_hash.
+ *
+ * Кто вызвал. aprovodka видит одного клиента — шлюз mcp-gate (*.mcp.letspack.ru),
+ * который сам авторизует пользователя (OAuth MS365) и кладёт личность в
+ * `params._meta` каждого tools/call (ключи META_* ниже). Пользователь подделать их
+ * не может: шлюз строит _meta сам, а порты aprovodka открыты только шлюзу и хосту.
+ * Без шлюза (stdio, локальный запуск) user = "direct:<ONEC_AUDIT_ACTOR|ONEC_LOGIN>".
+ *
+ * Конфигурация (всё опционально; без ONEC_AUDIT_DIR журнал выключен, поведение прежнее):
+ *   ONEC_AUDIT_DIR            каталог журнала: audit-YYYY-MM-DD.jsonl (UTC), файлы 0600.
+ *   ONEC_AUDIT_SERVER         метка базы в строках: ut | bp | zup (по умолчанию "1c").
+ *   ONEC_ALERT_WEBHOOK        URL для алертов: POST form-urlencoded `message=<текст>`
+ *                             (формат релея telegram.letspack.ru/telegram/send-message).
+ *   ONEC_ALERT_BURST_WRITES   порог «всплеска»: больше N пишущих вызовов за 10 минут
+ *                             от одного пользователя → алерт (по умолчанию 50).
+ *   ONEC_ALERT_PREFIX         префикс текста алерта (по умолчанию "aprovodka <server>").
+ *
+ * Fail-closed: перед пишущим инструментом в журнал пишется строка `phase: "start"`;
+ * не записалась — инструмент не выполняется. Чтение при сбое журнала выполняется,
+ * но уходит алерт. Каждая операция записи внутри инструмента дополнительно проходит
+ * через appendAudit в write-safety (тоже fail-closed).
+ */
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
+/** Ключи _meta, которые проставляет mcp-gate. */
+export const META_USER = "ru.letspack/user";
+export const META_USER_ID = "ru.letspack/user_id";
+export const META_CLIENT = "ru.letspack/client";
+export const META_REQUEST_ID = "ru.letspack/request_id";
+export const META_SESSION = "ru.letspack/session";
+export const META_ADMIN = "ru.letspack/admin";
+export const META_LEVEL = "ru.letspack/level";
+
+export type AuditStatus = "ok" | "error" | "denied" | "approval_required";
+
+export interface WriteNote {
+  method: string;
+  entity: string | null;
+  ref_key: string | null;
+  action: string | null;
+  op_hash: string;
+  fields?: string[];
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface AuditCtx {
+  request_id: string;
+  session_id: string | null;
+  user: string;
+  user_id: string | null;
+  admin: boolean;
+  client: string | null;
+  tool: string;
+  writes: WriteNote[];
+}
+
+const als = new AsyncLocalStorage<AuditCtx>();
+
+export function currentAuditCtx(): AuditCtx | undefined {
+  return als.getStore();
+}
+
+export function auditDir(): string | null {
+  const d = (process.env["ONEC_AUDIT_DIR"] ?? "").trim();
+  return d ? d : null;
+}
+
+export function auditEnabled(): boolean {
+  return auditDir() !== null;
+}
+
+function serverLabel(): string {
+  return (process.env["ONEC_AUDIT_SERVER"] ?? "").trim() || "1c";
+}
+
+function serviceLogin(): string {
+  return (
+    process.env["ONEC_AUDIT_ACTOR"] ??
+    process.env["ONEC_LOGIN"] ??
+    process.env["1C_LOGIN"] ??
+    "unknown"
+  );
+}
+
+// ──────────────────────────────────────────────────────────────
+// Маскирование аргументов
+// ──────────────────────────────────────────────────────────────
+
+const SECRET_KEY_RE = /(pass(word)?|пароль|secret|token|authorization|api[_-]?key|cookie|credential)/i;
+/** Ключи, в которых лежит содержимое файла — пишем только размер и sha256. */
+const CONTENT_KEY_RE = /(base64|content|file_data|data_url|bytes|binary)$/i;
+const BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
+const MAX_STR = 2000;
+const MAX_ARR = 50;
+
+function digest(s: string): { bytes: number; sha256: string } {
+  const buf = Buffer.from(s, "utf8");
+  return { bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") };
+}
+
+/**
+ * Аргументы в журнал: секреты → "***", содержимое файлов / base64 → {omitted, bytes, sha256},
+ * длинные строки обрезаются, массивы — первые 50 элементов + счётчик.
+ */
+export function sanitizeForAudit(v: unknown, key = "", depth = 0): unknown {
+  if (depth > 8) return "[depth]";
+  if (v === null || v === undefined) return v ?? null;
+  if (typeof v === "string") {
+    if (key && SECRET_KEY_RE.test(key)) return "***";
+    if ((key && CONTENT_KEY_RE.test(key) && v.length > 64) || (v.length > 256 && BASE64_RE.test(v))) {
+      return { omitted: "content", ...digest(v) };
+    }
+    if (v.startsWith("data:") && v.length > 64) return { omitted: "data_url", ...digest(v) };
+    if (v.length > MAX_STR) return { truncated: v.slice(0, 300), ...digest(v) };
+    return v;
+  }
+  if (typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    const head = v.slice(0, MAX_ARR).map((x) => sanitizeForAudit(x, key, depth + 1));
+    return v.length > MAX_ARR ? [...head, { more_items: v.length - MAX_ARR }] : head;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    out[k] = sanitizeForAudit(val, k, depth + 1);
+  }
+  return out;
+}
+
+// ──────────────────────────────────────────────────────────────
+// Файл журнала
+// ──────────────────────────────────────────────────────────────
+
+function dayFile(dir: string, d: Date): string {
+  return join(dir, `audit-${d.toISOString().slice(0, 10)}.jsonl`);
+}
+
+/** Записать строку в журнал дня. Бросает исключение, если не получилось (вызывающий решает, что делать). */
+export function writeAuditLine(entry: Record<string, unknown>): void {
+  const dir = auditDir();
+  if (!dir) return;
+  const now = new Date();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = dayFile(dir, now);
+  const fresh = !existsSync(file);
+  appendFileSync(
+    file,
+    JSON.stringify({ ts: now.toISOString(), server: serverLabel(), ...entry }) + "\n",
+    { encoding: "utf8", mode: 0o600 },
+  );
+  if (fresh) {
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      /* права — best effort, сама запись уже прошла */
+    }
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Алерты
+// ──────────────────────────────────────────────────────────────
+
+const alertSeen = new Map<string, number>();
+const ALERT_DEDUP_MS = 5 * 60_000;
+
+/** Алерт на вебхук (fire-and-forget). Одинаковый ключ — не чаще раза в 5 минут. */
+export function sendAlert(dedupKey: string, text: string): void {
+  const url = (process.env["ONEC_ALERT_WEBHOOK"] ?? "").trim();
+  const now = Date.now();
+  const last = alertSeen.get(dedupKey);
+  if (last && now - last < ALERT_DEDUP_MS) return;
+  alertSeen.set(dedupKey, now);
+  if (alertSeen.size > 1000) {
+    for (const [k, t] of alertSeen) if (now - t > ALERT_DEDUP_MS) alertSeen.delete(k);
+  }
+  const prefix = (process.env["ONEC_ALERT_PREFIX"] ?? "").trim() || `aprovodka ${serverLabel()}`;
+  const message = `⚠️ ${prefix}: ${text}`;
+  console.error(`[audit-alert] ${message}`);
+  if (!url) return;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 5000);
+  fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ message }).toString(),
+    signal: ctrl.signal,
+  })
+    .catch((e: unknown) => console.error(`[audit-alert] webhook failed: ${e instanceof Error ? e.message : String(e)}`))
+    .finally(() => clearTimeout(t));
+}
+
+/** Сброс внутреннего состояния (тесты). */
+export function resetAuditState(): void {
+  alertSeen.clear();
+  burst.clear();
+}
+
+// ──────────────────────────────────────────────────────────────
+// Всплеск записей
+// ──────────────────────────────────────────────────────────────
+
+const burst = new Map<string, number[]>();
+const BURST_WINDOW_MS = 10 * 60_000;
+
+function burstLimit(): number {
+  const n = Number(process.env["ONEC_ALERT_BURST_WRITES"]);
+  return Number.isFinite(n) && n > 0 ? n : 50;
+}
+
+function noteBurst(user: string): void {
+  const now = Date.now();
+  const arr = (burst.get(user) ?? []).filter((t) => t > now - BURST_WINDOW_MS);
+  arr.push(now);
+  burst.set(user, arr);
+  const n = burstLimit();
+  if (arr.length > n) {
+    sendAlert(`burst:${user}`, `всплеск записей — ${user}: ${arr.length} пишущих вызовов за 10 минут (порог ${n})`);
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Отметка операции записи (из write-safety)
+// ──────────────────────────────────────────────────────────────
+
+export function noteWrite(n: WriteNote): void {
+  const ctx = als.getStore();
+  if (!ctx) return;
+  if (ctx.writes.length < 100) ctx.writes.push(n);
+}
+
+// ──────────────────────────────────────────────────────────────
+// Обёртка инструмента
+// ──────────────────────────────────────────────────────────────
+
+interface ToolResult {
+  content?: Array<{ type: string; text?: string }>;
+  isError?: boolean;
+  [k: string]: unknown;
+}
+
+type Extra = { _meta?: Record<string, unknown>; sessionId?: string } | undefined;
+
+function metaStr(meta: Record<string, unknown> | undefined, k: string): string | null {
+  const v = meta?.[k];
+  return typeof v === "string" && v.trim() ? v.trim().slice(0, 300) : null;
+}
+
+function buildCtx(tool: string, extra: Extra): AuditCtx {
+  const meta = extra?._meta;
+  const user = metaStr(meta, META_USER);
+  return {
+    request_id: metaStr(meta, META_REQUEST_ID) ?? randomUUID(),
+    session_id: metaStr(meta, META_SESSION) ?? extra?.sessionId ?? null,
+    user: user ?? `direct:${serviceLogin()}`,
+    user_id: metaStr(meta, META_USER_ID),
+    admin: meta?.[META_ADMIN] === true,
+    client: metaStr(meta, META_CLIENT),
+    tool,
+    writes: [],
+  };
+}
+
+function resultText(r: ToolResult | undefined): string {
+  return (r?.content ?? []).map((c) => (typeof c.text === "string" ? c.text : "")).join("\n");
+}
+
+const DENY_RE = /(ONEC_WRITE_MODE=deny|только администратор|недостаточно прав|нет прав|access denied|forbidden|запрещ)/i;
+
+function classify(r: ToolResult | undefined, text: string): AuditStatus {
+  if (/"write_safety"\s*:\s*"preview"/.test(text)) return "approval_required";
+  if (r?.isError) return DENY_RE.test(text) ? "denied" : "error";
+  return "ok";
+}
+
+function countRows(text: string): number | null {
+  if (!text || text.length > 5_000_000) return null;
+  try {
+    const j = JSON.parse(text) as unknown;
+    if (Array.isArray(j)) return j.length;
+    if (j && typeof j === "object") {
+      const v = (j as Record<string, unknown>)["value"];
+      if (Array.isArray(v)) return v.length;
+      const ret = (j as Record<string, unknown>)["returned"];
+      if (typeof ret === "number") return ret;
+    }
+  } catch {
+    /* не JSON — строк не считаем */
+  }
+  return null;
+}
+
+function errorResult(text: string): ToolResult {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * Обернуть обработчик инструмента журналом. Без ONEC_AUDIT_DIR возвращает обработчик как есть.
+ */
+export function withAudit<P, R>(
+  tool: string,
+  isWrite: boolean,
+  cb: (params: P, extra: Extra) => R | Promise<R>,
+): (params: P, extra: Extra) => Promise<R> {
+  return async (params: P, extra: Extra): Promise<R> => {
+    if (!auditEnabled()) return cb(params, extra);
+    const ctx = buildCtx(tool, extra);
+    const args = sanitizeForAudit(params ?? {});
+    const base = {
+      kind: "call",
+      request_id: ctx.request_id,
+      session_id: ctx.session_id,
+      user: ctx.user,
+      user_1c: serviceLogin(),
+      client: ctx.client,
+      tool,
+      write_tool: isWrite,
+    };
+
+    if (isWrite) {
+      noteBurst(ctx.user);
+      try {
+        writeAuditLine({ ...base, phase: "start", args });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        sendAlert(`audit-fail-write`, `журнал аудита недоступен (${msg}) — запись ${tool} от ${ctx.user} ОТКЛОНЕНА`);
+        return errorResult(
+          `Журнал аудита недоступен (${msg}). Запись в 1С не выполнена: пишущие операции без журнала запрещены (fail-closed). Сообщите администратору.`,
+        ) as unknown as R;
+      }
+    }
+
+    const t0 = Date.now();
+    let result: R | undefined;
+    let thrown: unknown;
+    try {
+      result = await als.run(ctx, () => Promise.resolve(cb(params, extra)));
+    } catch (e) {
+      thrown = e;
+    }
+    const r = result as unknown as ToolResult | undefined;
+    const text = thrown ? (thrown instanceof Error ? thrown.message : String(thrown)) : resultText(r);
+    const status: AuditStatus = thrown ? (DENY_RE.test(text) ? "denied" : "error") : classify(r, text);
+    const line: Record<string, unknown> = {
+      ...base,
+      ...(isWrite ? { phase: "end" } : {}),
+      args,
+      status,
+      error: status === "error" || status === "denied" ? text.slice(0, 1000) : null,
+      duration_ms: Date.now() - t0,
+      result_size: { bytes: Buffer.byteLength(text, "utf8"), rows: thrown ? null : countRows(text) },
+      ...(ctx.writes.length ? { write: ctx.writes } : {}),
+    };
+    try {
+      writeAuditLine(line);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      sendAlert(`audit-fail-${isWrite ? "w" : "r"}`, `журнал аудита недоступен (${msg}) — вызов ${tool} от ${ctx.user} не записан`);
+    }
+    if (status === "denied") sendAlert(`denied:${ctx.user}:${tool}`, `отказ по правам — ${ctx.user}, ${tool}: ${text.slice(0, 200)}`);
+    if (status === "approval_required") sendAlert(`approval:${ctx.request_id}`, `нужно подтверждение — ${ctx.user}, ${tool}`);
+    if (thrown) throw thrown;
+    return result as R;
+  };
+}
+
+// ──────────────────────────────────────────────────────────────
+// Чтение журнала (get_audit_log)
+// ──────────────────────────────────────────────────────────────
+
+export interface AuditQuery {
+  date_from?: string;
+  date_to?: string;
+  user?: string;
+  tool?: string;
+  entity?: string;
+  ref_key?: string;
+  status?: string;
+  request_id?: string;
+  include_write_events?: boolean;
+  limit?: number;
+}
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function readAuditLog(q: AuditQuery): { files: string[]; returned: number; truncated: boolean; rows: unknown[] } {
+  const dir = auditDir();
+  if (!dir) throw new Error("Журнал аудита выключен (ONEC_AUDIT_DIR не задан).");
+  const today = new Date().toISOString().slice(0, 10);
+  const from = q.date_from && DAY_RE.test(q.date_from) ? q.date_from : today;
+  const to = q.date_to && DAY_RE.test(q.date_to) ? q.date_to : from > today ? from : today;
+  const limit = Math.min(Math.max(Number(q.limit) || 200, 1), 2000);
+  const files = existsSync(dir)
+    ? readdirSync(dir)
+        .filter((f) => /^audit-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+        .filter((f) => {
+          const d = f.slice(6, 16);
+          return d >= from && d <= to;
+        })
+        .sort()
+        .reverse()
+    : [];
+  const userQ = q.user?.toLowerCase();
+  const rows: unknown[] = [];
+  let truncated = false;
+  outer: for (const f of files) {
+    const lines = readFileSync(join(dir, f), "utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const s = lines[i];
+      if (!s) continue;
+      let o: Record<string, unknown>;
+      try {
+        o = JSON.parse(s) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (o["kind"] === "write_event" && !q.include_write_events) continue;
+      if (o["kind"] === "call" && o["phase"] === "start") continue;
+      if (q.request_id && o["request_id"] !== q.request_id) continue;
+      if (userQ && !String(o["user"] ?? "").toLowerCase().includes(userQ)) continue;
+      if (q.tool && o["tool"] !== q.tool) continue;
+      if (q.status && o["status"] !== q.status) continue;
+      if (q.entity || q.ref_key) {
+        const hay = JSON.stringify([o["args"], o["write"], o["path"]]);
+        if (q.entity && !hay.includes(q.entity)) continue;
+        if (q.ref_key && !hay.toLowerCase().includes(q.ref_key.toLowerCase())) continue;
+      }
+      if (rows.length >= limit) {
+        truncated = true;
+        break outer;
+      }
+      rows.push(o);
+    }
+  }
+  return { files, returned: rows.length, truncated, rows };
+}

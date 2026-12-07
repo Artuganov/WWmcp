@@ -30,6 +30,7 @@
 
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
+import { auditEnabled, currentAuditCtx, noteWrite, sanitizeForAudit, writeAuditLine } from "./audit.js";
 
 export type WriteMode = "off" | "deny" | "preview" | "approval";
 
@@ -120,6 +121,21 @@ function keyedBase(p: ParsedPath): string {
  * payload is useless) — the ledger is as sensitive as the 1C data itself.
  */
 export function appendAudit(entry: Record<string, unknown>): void {
+  // Общий журнал всех вызовов (ONEC_AUDIT_DIR, lib/audit.ts): событие записи с тем же
+  // request_id, что и строка вызова инструмента. Тело — без секретов и base64.
+  if (auditEnabled()) {
+    const ctx = currentAuditCtx();
+    const { body, inverse, ...rest } = entry;
+    writeAuditLine({
+      kind: "write_event",
+      request_id: ctx?.request_id ?? null,
+      user: ctx?.user ?? null,
+      tool: ctx?.tool ?? null,
+      ...rest,
+      ...(body !== undefined ? { body: sanitizeForAudit(body) } : {}),
+      ...(inverse !== undefined ? { inverse: sanitizeForAudit(inverse) } : {}),
+    });
+  }
   const file = process.env["ONEC_AUDIT_LOG"];
   if (!file) return;
   const actor =
@@ -476,6 +492,19 @@ export async function guardWrite(
     return preview.envelope;
   }
 
+  const pp = parsePath(op.path);
+  const patchBody = op.method === "PATCH" && op.body && typeof op.body === "object" ? (op.body as Record<string, unknown>) : null;
+  const before = previews.get(hash)?.before;
+  noteWrite({
+    method: op.method,
+    entity: pp?.entity ?? null,
+    ref_key: pp?.refKey ?? null,
+    action: pp?.action ?? null,
+    op_hash: hash,
+    ...(patchBody ? { fields: Object.keys(patchBody), after: sanitizeForAudit(patchBody) } : {}),
+    ...(before ? { before: sanitizeForAudit(before) } : {}),
+  });
+
   // Logged BEFORE the write: if the ledger is unwritable the write never happens.
   appendAudit({
     event: "attempt",
@@ -501,7 +530,6 @@ export async function guardWrite(
 
   if (mode === "off") return result;
 
-  const before = previews.get(hash)?.before;
   previews.delete(hash);
   const rb = registerRollback(hash, op, before);
   const envelope: ExecutedEnvelope = {

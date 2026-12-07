@@ -84,8 +84,22 @@ import {
 } from "./tools/safety.js";
 import { registerPresetTools } from "./tools/presets.js";
 import { getWriteMode } from "./lib/write-safety.js";
+import { auditEnabled, withAudit, currentAuditCtx, readAuditLog } from "./lib/audit.js";
 
 export const logger = createLogger("aprovodka");
+
+const getAuditLogSchema = z.object({
+  date_from: z.string().optional().describe("С даты YYYY-MM-DD (UTC), по умолчанию сегодня"),
+  date_to: z.string().optional().describe("По дату YYYY-MM-DD включительно, по умолчанию сегодня"),
+  user: z.string().optional().describe("Подстрока логина/почты пользователя"),
+  tool: z.string().optional().describe("Точное имя инструмента"),
+  entity: z.string().optional().describe("Подстрока имени сущности 1С, например Document_ЗаказКлиента"),
+  ref_key: z.string().optional().describe("Ref_Key (GUID) объекта"),
+  status: z.enum(["ok", "error", "denied", "approval_required"]).optional(),
+  request_id: z.string().optional().describe("id вызова — вместе с include_write_events показывает всю цепочку"),
+  include_write_events: z.boolean().optional().describe("Добавить события записи (attempt/executed/preview/approved)"),
+  limit: z.number().int().min(1).max(2000).optional().describe("Сколько строк, по умолчанию 200"),
+});
 
 /**
  * Единственный источник версии — package.json. Раньше здесь стоял литерал с
@@ -198,6 +212,8 @@ export function countRegisteredTools(modules: Set<ModuleName>): number {
     // deny: пишущие инструменты не регистрируются вообще.
     if (mode === "deny") count -= MODULE_WRITE_TOOL_COUNTS[m] ?? 0;
   }
+  // get_audit_log — только при включённом журнале (ONEC_AUDIT_DIR).
+  if (auditEnabled()) count += 1;
   // approve_write + rollback_write существуют только при preview/approval:
   // в deny одобрять нечего, в off гейта нет.
   if (mode === "preview" || mode === "approval") count += 2;
@@ -212,13 +228,30 @@ export function createServer(): McpServer {
 
   const modules = getEnabledModules();
 
+  // Журнал аудита (ONEC_AUDIT_DIR): каждый зарегистрированный инструмент оборачивается
+  // в withAudit — одна точка, ничего не забыть при добавлении инструмента. Пишущие
+  // (зарегистрированные через writeTool ниже + approve/rollback) — fail-closed.
+  const writeNames = new Set<string>(["approve_write", "rollback_write"]);
+  if (auditEnabled()) {
+    const rawTool = server.tool.bind(server) as (...a: unknown[]) => unknown;
+    (server as unknown as { tool: (...a: unknown[]) => unknown }).tool = (...a: unknown[]) => {
+      const name = String(a[0]);
+      const cb = a[a.length - 1] as (p: unknown, e: unknown) => unknown;
+      const wrapped = withAudit(name, writeNames.has(name), cb as never);
+      return rawTool(...a.slice(0, -1), wrapped);
+    };
+  }
+
   // ONEC_WRITE_MODE=deny — режим «только чтение» для работ на чужой базе:
   // 12 пишущих инструментов не регистрируются, модель их даже не видит.
   // Регистрация именно этих 12 идёт через writeTool вместо server.tool.
   const writeTool: typeof server.tool =
     getWriteMode() === "deny"
       ? ((() => undefined) as unknown as typeof server.tool)
-      : server.tool.bind(server);
+      : (((...a: unknown[]) => {
+          writeNames.add(String(a[0]));
+          return (server.tool as (...x: unknown[]) => unknown)(...a);
+        }) as unknown as typeof server.tool);
 
   // Описания читает модель: без явной строки про has_more она не поймёт, что выдача
   // обрезана и что делать дальше. Держим одной константой, чтобы формулировка не
@@ -737,6 +770,23 @@ export function createServer(): McpServer {
   // Off by default: writes behave exactly as before and these tools do not exist.
   // В deny одобрять нечего — пишущих инструментов в реестре нет.
   const gateMode = getWriteMode();
+  if (auditEnabled()) {
+    server.tool(
+      "get_audit_log",
+      "Журнал аудита вызовов aprovodka (только администратор): кто, когда, через какой клиент, какой " +
+      "инструмент с какими аргументами (секреты и содержимое файлов замаскированы), статус " +
+      "ok/error/denied/approval_required, длительность, размер ответа, что записано в 1С. Новые сверху. " +
+      "Даты — YYYY-MM-DD (UTC), по умолчанию сегодня; user — подстрока логина/почты.",
+      getAuditLogSchema.shape,
+      withErrorHandling(async (params) => {
+        if (!currentAuditCtx()?.admin) {
+          throw new Error("get_audit_log доступен только администратору (super-admin в insider).");
+        }
+        return { content: [{ type: "text", text: JSON.stringify(readAuditLog(params)) }] };
+      }),
+    );
+  }
+
   if (gateMode === "preview" || gateMode === "approval") {
     server.tool(
       "approve_write",

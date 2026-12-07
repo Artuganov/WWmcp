@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.17.0
+
+### Minor Changes
+
+- Журнал аудита ВСЕХ вызовов инструментов (`ONEC_AUDIT_DIR`, файлы `audit-YYYY-MM-DD.jsonl`, 0600).
+  Строка на вызов: `request_id`, `session_id`, `user` (из `_meta` шлюза mcp-gate: `ru.letspack/user`,
+  `…/client`, `…/request_id`, `…/admin`), `user_1c`, `client`, `server` (`ONEC_AUDIT_SERVER`), `tool`,
+  `args` (секреты → `***`, base64/содержимое файлов → размер + sha256), `status`
+  (`ok|error|denied|approval_required`), `error`, `duration_ms`, `result_size`, `write`
+  (entity, Ref_Key, op_hash, поля, before/after). События write-safety ложатся в тот же файл
+  (`kind: write_event`) с тем же `request_id`.
+- Пишущие инструменты — fail-closed: строка `phase: start` не записалась → в 1С не ходим.
+  Чтение при сбое журнала выполняется, уходит алерт.
+- Алерты на вебхук `ONEC_ALERT_WEBHOOK` (form `message=`, релей Telegram): отказ по правам,
+  запрос подтверждения, сбой журнала, всплеск записей (> `ONEC_ALERT_BURST_WRITES`, по умолчанию 50, за 10 мин).
+- Инструмент `get_audit_log` (только при `ONEC_AUDIT_DIR`; выполняется только с `_meta` admin=true от шлюза):
+  фильтры по датам, user, tool, entity, Ref_Key, status, request_id; лимит до 2000.
+
 ## 4.12.0
 
 ### Minor Changes
