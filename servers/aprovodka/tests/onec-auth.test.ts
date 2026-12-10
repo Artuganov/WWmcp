@@ -172,7 +172,7 @@ describe("per-call 1C user (JWT) for AI agents", () => {
     const calls: Array<{ auth: string }> = [];
     vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
       calls.push({ auth: new Headers(init?.headers).get("Authorization") ?? "" });
-      return { ok: false, status: 401, statusText: "Unauthorized", text: async () => "Access denied", headers: new Map() };
+      return { ok: false, status: 401, statusText: "Unauthorized", text: async () => '{"odata.error":{"code":"20","message":{"lang":"ru","value":"Access denied"}}}', headers: new Map() };
     }));
     const client = await connect();
     const r = await client.callTool({
@@ -180,7 +180,8 @@ describe("per-call 1C user (JWT) for AI agents", () => {
       arguments: { document_type: "ЗаказКлиента", top: 1 },
       _meta: { ...HUMAN, "ru.letspack/onec_login": "ivanov@letspack.ru" },
     });
-    expect(text(r)).toMatch(/сопоставлен/);
+    expect(text(r)).toMatch(/Access denied.*код 20/);
+    expect(text(r)).toMatch(/не истёкший токен/);
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.every((c) => c.auth.startsWith("Bearer "))).toBe(true);
   });
@@ -206,5 +207,23 @@ describe("per-call 1C user (JWT) for AI agents", () => {
     const client = await connect();
     await client.callTool({ name: "post_document", arguments: { document_type: "ЗаказКлиента", ref_key: GUID }, _meta: HUMAN });
     expect(calls.some((c) => c.method === "POST" && c.url.includes("/Post"))).toBe(true);
+  });
+  it("count_entities under RLS: $inlinecount denied → counted by Ref_Key pages, honest partial if a page is denied", async () => {
+    let pages = 0;
+    vi.stubGlobal("fetch", vi.fn(async (u: string) => {
+      const url = decodeURIComponent(String(u));
+      const deny = { ok: false, status: 401, statusText: "Unauthorized", text: async () => '{"odata.error":{"code":"20","message":{"lang":"ru","value":"Access denied"}}}', headers: new Map() };
+      if (url.includes("$inlinecount")) return deny;
+      pages++;
+      if (url.includes("Partners")) return deny;
+      const n = url.includes("$skip=0") ? 1000 : 234;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ value: Array.from({ length: n }, (_, i) => ({ Ref_Key: String(i) })) }), headers: new Map() };
+    }));
+    const client = await connect();
+    const r1 = JSON.parse(text(await client.callTool({ name: "count_entities", arguments: { entity: "Document_CRM_Интерес" }, _meta: AGENT })));
+    expect(r1).toMatchObject({ count: 1234, method: "select" });
+    const r2 = JSON.parse(text(await client.callTool({ name: "count_entities", arguments: { entity: "Catalog_Partners" }, _meta: AGENT })));
+    expect(r2).toMatchObject({ count: null, partial: true, reason: "access_denied", counted_at_least: 0 });
+    expect(pages).toBeGreaterThan(0);
   });
 });

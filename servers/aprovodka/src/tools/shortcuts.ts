@@ -64,9 +64,52 @@ export async function handleCountEntities(
   };
   if (params.filter) query["$filter"] = params.filter;
   const path = buildODataPath(params.entity, query);
-  const raw = (await oneCGet(path)) as Record<string, unknown>;
-  const count = raw["odata.count"] ?? raw["@odata.count"] ?? null;
-  return JSON.stringify({ entity: params.entity, count });
+  try {
+    const raw = (await oneCGet(path)) as Record<string, unknown>;
+    const count = raw["odata.count"] ?? raw["@odata.count"] ?? null;
+    return JSON.stringify({ entity: params.entity, count });
+  } catch (e) {
+    if (!(e as { onecDenied?: boolean })?.onecDenied) throw e;
+    return JSON.stringify(await countBySelect(params.entity, params.filter, (e as Error).message));
+  }
+}
+
+/**
+ * Запасной подсчёт под ограничениями доступа: $inlinecount задевает все строки, и при RLS 1С отказывает целиком.
+ * Считаем выборкой Ref_Key страницами; страница, задевшая недоступную строку, тоже даёт отказ — тогда отдаём
+ * сколько успели и честную пометку. Потолок — COUNT_FALLBACK_MAX строк (по умолчанию 20 000).
+ */
+async function countBySelect(entity: string, filter: string | undefined, why: string): Promise<Record<string, unknown>> {
+  const page = 1000;
+  const max = Math.max(page, Number(process.env["COUNT_FALLBACK_MAX"]) || 20_000);
+  let n = 0;
+  let stoppedBy: string | null = null;
+  for (let skip = 0; skip < max; skip += page) {
+    const q: Record<string, string> = { $format: "json", $select: "Ref_Key", $top: String(page), $skip: String(skip) };
+    if (filter) q["$filter"] = filter;
+    let rows: unknown[];
+    try {
+      const r = (await oneCGet(buildODataPath(entity, q))) as Record<string, unknown>;
+      rows = Array.isArray(r["value"]) ? (r["value"] as unknown[]) : [];
+    } catch (e) {
+      if (!(e as { onecDenied?: boolean })?.onecDenied) throw e;
+      stoppedBy = "access_denied";
+      break;
+    }
+    n += rows.length;
+    if (rows.length < page) return { entity, count: n, method: "select", note: "Посчитано выборкой Ref_Key: подсчёт 1С ($inlinecount) под этим пользователем запрещён правами/RLS." };
+  }
+  return {
+    entity,
+    count: null,
+    counted_at_least: n,
+    method: "select",
+    partial: true,
+    reason: stoppedBy ?? "limit",
+    note: stoppedBy
+      ? `Точное число недоступно: 1С отказывает, как только выборка задевает запись вне прав пользователя (RLS; OData не умеет «РАЗРЕШЕННЫЕ»). Успели посчитать ${n}. Сузьте $filter до своих записей. Исходный отказ: ${why.slice(0, 160)}`
+      : `Выборкой посчитано не меньше ${n} (потолок ${max}); сузьте $filter.`,
+  };
 }
 
 // ──────────────────────────────────────────────────────────────
