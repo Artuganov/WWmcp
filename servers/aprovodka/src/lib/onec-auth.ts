@@ -8,8 +8,12 @@
  * ключом из default.vrd (`<accessTokenAuthentication>`), `sub` = имя пользователя ИБ.
  * Пароли пользователей-агентов нигде не хранятся.
  *
- * Fail-closed: пользователь из _meta не в списке ONEC_JWT_USERS или ключ не настроен —
- * запрос НЕ выполняется (под сервисной учёткой агент не пойдёт никогда).
+ * Люди (с 10.12.2026, «только через MS365»): шлюз кладёт `ru.letspack/onec_login` = UPN из OAuth MS365;
+ * токен выпускается эмитентом ONEC_JWT_PEOPLE_ISSUER с sub = UPN, 1С находит пользователя по его ключу
+ * сопоставления для этого эмитента (`authenticationUserPropertyName="matchingKey"` в default.vrd).
+ *
+ * Fail-closed: пользователь из _meta не в списке ONEC_JWT_USERS / UPN не из ONEC_JWT_PEOPLE_DOMAIN /
+ * ключ не настроен — запрос НЕ выполняется (под сервисной учёткой ни агент, ни человек не пойдёт).
  *
  * Конфигурация:
  *   ONEC_JWT_KEY_FILE   путь к закрытому ключу RSA (PEM), подпись RS256.
@@ -17,9 +21,10 @@
  *   ONEC_JWT_AUDIENCE   aud — accessTokenRecepientName в default.vrd (по умолчанию ut-odata).
  *   ONEC_JWT_USERS      имена пользователей ИБ через запятую, которым можно выпускать токен.
  *   ONEC_JWT_TTL        время жизни токена, с (по умолчанию 600).
+ *   ONEC_JWT_PEOPLE_ISSUER  iss для людей (по умолчанию aprovodka.letspack.ms365).
+ *   ONEC_JWT_PEOPLE_DOMAIN  допустимый домен UPN людей (по умолчанию letspack.ru).
  *
- * Плюс запреты для агента (`ru.letspack/agent` или onec_user): удалять и ставить/снимать пометку удаления
- * нельзя — проверка в самой нижней точке записи (client.ts → assertAgentWrite). Проведение разрешено (10.12.2026).
+ * Запретов для агентов на уровне aprovodka нет (10.12.2026): права — роли их пользователей в 1С.
  */
 
 import { createPrivateKey, randomUUID, sign, type KeyObject } from "node:crypto";
@@ -54,11 +59,11 @@ const b64u = (b: Buffer | string): string =>
   Buffer.from(b).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 /** Подписать токен доступа 1С для пользователя ИБ. Экспортирован для тестов. */
-export function signOneCToken(user: string, key: KeyObject, now = Math.floor(Date.now() / 1000)): { token: string; exp: number } {
+export function signOneCToken(user: string, key: KeyObject, now = Math.floor(Date.now() / 1000), issuer?: string): { token: string; exp: number } {
   const ttl = Math.max(60, Math.min(3600, Number(env("ONEC_JWT_TTL", "600")) || 600));
   const header = { alg: "RS256", typ: "JWT" };
   const payload = {
-    iss: env("ONEC_JWT_ISSUER", "aprovodka.letspack"),
+    iss: issuer ?? env("ONEC_JWT_ISSUER", "aprovodka.letspack"),
     sub: user,
     aud: env("ONEC_JWT_AUDIENCE", "ut-odata"),
     iat: now,
@@ -95,6 +100,32 @@ export function tokenFor(user: string): string {
   return t.token;
 }
 
+/** Токен для человека по UPN MS365 (fail-closed). */
+export function tokenForLogin(login: string): string {
+  const domain = env("ONEC_JWT_PEOPLE_DOMAIN", "letspack.ru").toLowerCase();
+  const upn = login.trim().toLowerCase();
+  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+$/.test(upn) || !upn.endsWith("@" + domain)) {
+    throw new Error(`Вход в 1С через Claude — только по корпоративной учётке MS365 (@${domain}); «${login}» не подходит. Запрос не выполнен.`);
+  }
+  const key = privateKey();
+  if (!key) throw new Error("Вход в 1С по токену доступа не настроен (ONEC_JWT_KEY_FILE). Запрос не выполнен.");
+  const now = Math.floor(Date.now() / 1000);
+  const ck = "login:" + upn;
+  const hit = tokenCache.get(ck);
+  if (hit && hit.exp - now > 60) return hit.token;
+  const t = signOneCToken(upn, key, now, env("ONEC_JWT_PEOPLE_ISSUER", "aprovodka.letspack.ms365"));
+  tokenCache.set(ck, t);
+  return t.token;
+}
+
+/** Кто идёт в 1С в этом вызове — для текста ошибки 401/403. */
+export function callIdentity(): string | null {
+  const ctx = currentAuditCtx();
+  if (ctx?.onec_user) return `пользователь 1С «${ctx.onec_user}» (ИИ-агент)`;
+  if (ctx?.onec_login) return `пользователь 1С, сопоставленный с ${ctx.onec_login}`;
+  return null;
+}
+
 /** Basic для сервисной учётки, Bearer-JWT для пользователя из контекста вызова. */
 export class PerCallOneCAuth implements AuthStrategy {
   readonly type = "onec-per-call";
@@ -106,14 +137,20 @@ export class PerCallOneCAuth implements AuthStrategy {
 
   async authenticate(req: RequestInit): Promise<RequestInit> {
     const headers = new Headers(req.headers);
-    const user = currentAuditCtx()?.onec_user;
-    headers.set("Authorization", user ? `Bearer ${tokenFor(user)}` : `Basic ${this.basic}`);
+    const ctx = currentAuditCtx();
+    const auth = ctx?.onec_user
+      ? `Bearer ${tokenFor(ctx.onec_user)}`
+      : ctx?.onec_login
+        ? `Bearer ${tokenForLogin(ctx.onec_login)}`
+        : `Basic ${this.basic}`;
+    headers.set("Authorization", auth);
     return { ...req, headers };
   }
 
   invalidate(): void {
-    const user = currentAuditCtx()?.onec_user;
-    if (user) tokenCache.delete(user);
+    const ctx = currentAuditCtx();
+    if (ctx?.onec_user) tokenCache.delete(ctx.onec_user);
+    if (ctx?.onec_login) tokenCache.delete("login:" + ctx.onec_login);
   }
 }
 
@@ -124,32 +161,15 @@ export function agentCall(): { agent: string; user: string | null } | null {
   return { agent: ctx.agent ?? ctx.onec_user ?? "agent", user: ctx.onec_user };
 }
 
-// Антон 10.12.2026 17:31: «Проведение агентам разрешено, отдельно запрещать не нужно». Пометка удаления и удаление
-// пока закрыты (решения не было) — обратимо снимается здесь и в шлюзе (AGENT_FORBIDDEN_TOOLS).
-const FORBIDDEN_FIELDS = ["DeletionMark"];
-
-/**
- * Запреты для агента в нижней точке записи: удаление (DELETE) и пометка удаления (поле DeletionMark).
- * Проведение, отмена проведения и правка проведённых документов разрешены. Бросает ошибку — запись не выполняется.
- */
+// Агентам с 10.12.2026 разрешено всё, что разрешают их роли в 1С (проведение — Антон 17:31, пометка удаления и
+// удаление — владелец «да» на все вопросы). Точка оставлена: новый запрет для агентов добавлять сюда.
 export async function assertAgentWrite(
-  method: "POST" | "PATCH" | "DELETE",
+  _method: "POST" | "PATCH" | "DELETE",
   _path: string,
-  body: unknown,
+  _body: unknown,
   _readPosted?: (path: string) => Promise<unknown>,
 ): Promise<void> {
-  const a = agentCall();
-  if (!a) return;
-  const who = `ИИ-агент (${a.user ?? a.agent})`;
-  if (method === "DELETE") {
-    throw new Error(`${who}: удаление объектов 1С агенту запрещено. Оставьте задачу человеку.`);
-  }
-  if (body && typeof body === "object" && !Array.isArray(body)) {
-    const bad = FORBIDDEN_FIELDS.filter((f) => f in (body as Record<string, unknown>));
-    if (bad.length) {
-      throw new Error(`${who}: пометку удаления (${bad.join(", ")}) агенту ставить и снимать нельзя — только человек.`);
-    }
-  }
+  return;
 }
 
 /** Сброс кэшей (тесты). */

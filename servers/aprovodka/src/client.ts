@@ -9,7 +9,7 @@
 import { BaseHttpClient, createLogger } from "@theyahia/mcp-core";
 import { enrichOneCError } from "./lib/errors.js";
 import { guardWrite } from "./lib/write-safety.js";
-import { PerCallOneCAuth, assertAgentWrite } from "./lib/onec-auth.js";
+import { PerCallOneCAuth, assertAgentWrite, callIdentity } from "./lib/onec-auth.js";
 
 const logger = createLogger("aprovodka");
 
@@ -18,8 +18,25 @@ async function withOneCErrorEnrichment<T>(p: Promise<T>): Promise<T> {
   try {
     return await p;
   } catch (e) {
+    const status = (e as { status?: unknown })?.status;
+    const who = callIdentity();
+    if (who && (status === 401 || status === 403)) {
+      // Под личным пользователем 401 почти всегда значит «1С его не пустила»: не включён вход токеном доступа,
+      // нет ключа сопоставления с MS365 или нет прав на объект. Под MCP не повторяем — это и есть защита.
+      throw new Error(
+        `1С отказала (HTTP ${status}): ${who}. Причины: у пользователя 1С не включена «Аутентификация токеном доступа» ` +
+          "или нет ключа сопоставления с учёткой MS365, либо у него нет прав на эту операцию. " +
+          "Запрос под общей учёткой не выполняется — обратитесь к администратору 1С.",
+      );
+    }
     throw enrichOneCError(e);
   }
+}
+
+/** Таймаут записи: проведение в 1С бывает дольше 15 с, а повторять запись нельзя (дубли). */
+function writeTimeout(): number {
+  const n = Number(process.env["ONEC_WRITE_TIMEOUT_MS"]);
+  return Number.isFinite(n) && n >= 15_000 ? n : 120_000;
 }
 
 /**
@@ -175,7 +192,7 @@ export async function oneCRawWrite(
   body?: unknown,
 ): Promise<unknown> {
   await assertAgentWrite(method, path, body, oneCGet);
-  return withOneCErrorEnrichment(limited(() => getClient().request({ method, path, body })));
+  return withOneCErrorEnrichment(limited(() => getClient().request({ method, path, body, timeout: writeTimeout() })));
 }
 
 export async function oneCPost(path: string, body: unknown): Promise<unknown> {
@@ -187,7 +204,7 @@ export async function oneCPost(path: string, body: unknown): Promise<unknown> {
  * но со своим таймаутом: загрузка файла в том идёт дольше пятнадцати секунд.
  * Повторов нет — POST не идемпотентен (см. BaseHttpClient).
  */
-export async function oneCServicePost(path: string, body: unknown, timeout = 120_000): Promise<unknown> {
+export async function oneCServicePost(path: string, body: unknown, timeout = writeTimeout()): Promise<unknown> {
   return guardWrite(
     { method: "POST", path, body },
     async () => {

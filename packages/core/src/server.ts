@@ -86,7 +86,22 @@ export async function startHttp(
   }
 
   const app = express();
-  app.use(express.json());
+  // Лимит тела: PATCH табличной части в сотни строк не влезает в дефолтные 100kb (раньше правилось патчем образа).
+  app.use(express.json({ limit: process.env["HTTP_BODY_LIMIT"] || "10mb" }));
+
+  // Общий секрет клиента (MCP_HTTP_SECRET): без заголовка X-MCP-Secret /mcp отвечает 401.
+  // Нужен, когда за сервером стоит шлюз, который сам авторизует людей и передаёт личность в _meta:
+  // без секрета любой, кто достучался до порта, представился бы кем угодно. /health — без секрета.
+  const secret = (process.env["MCP_HTTP_SECRET"] ?? "").trim();
+  if (secret) {
+    const { timingSafeEqual } = await import("node:crypto");
+    const want = Buffer.from(secret);
+    app.use("/mcp", (req: any, res: any, next: any) => {
+      const got = Buffer.from(String(req.headers["x-mcp-secret"] ?? ""));
+      if (got.length === want.length && timingSafeEqual(got, want)) return next();
+      res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "unauthorized" } });
+    });
+  }
 
   // CORS — default deny-all (empty allowlist). Opt in via corsOrigins.
   // "*" allows any origin (dev only); otherwise the request Origin is echoed
@@ -104,7 +119,7 @@ export async function startHttp(
     res.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.header(
       "Access-Control-Allow-Headers",
-      "Content-Type, mcp-session-id",
+      "Content-Type, mcp-session-id, x-mcp-secret",
     );
     if (_req.method === "OPTIONS") return res.sendStatus(204);
     next();

@@ -47,6 +47,11 @@ export const META_LEVEL = "ru.letspack/level";
  * его только агентам; без ключа — сервисная учётка ONEC_LOGIN, как раньше. См. lib/onec-auth.ts.
  */
 export const META_ONEC_USER = "ru.letspack/onec_user";
+/**
+ * Логин MS365 человека (UPN), пришедшего через шлюз. Если задан — запрос идёт под его пользователем 1С
+ * по токену доступа (sub = UPN, пользователь находится по ключу сопоставления эмитента ONEC_JWT_PEOPLE_ISSUER).
+ */
+export const META_ONEC_LOGIN = "ru.letspack/onec_login";
 /** Код ИИ-агента (sales, purchasing) — агенту нельзя проводить, удалять и ставить пометку удаления. */
 export const META_AGENT = "ru.letspack/agent";
 
@@ -76,6 +81,8 @@ export interface AuditCtx {
   onec_user: string | null;
   /** Код ИИ-агента или null. */
   agent: string | null;
+  /** UPN человека для входа в 1С по токену (null — не переключён, сервисная учётка). */
+  onec_login: string | null;
 }
 
 const als = new AsyncLocalStorage<AuditCtx>();
@@ -283,6 +290,7 @@ function buildCtx(tool: string, extra: Extra): AuditCtx {
     writes: [],
     onec_user: metaStr(meta, META_ONEC_USER),
     agent: metaStr(meta, META_AGENT),
+    onec_login: metaStr(meta, META_ONEC_LOGIN)?.toLowerCase() ?? null,
   };
 }
 
@@ -337,7 +345,7 @@ export function withAudit<P, R>(
       request_id: ctx.request_id,
       session_id: ctx.session_id,
       user: ctx.user,
-      user_1c: ctx.onec_user ?? serviceLogin(),
+      user_1c: ctx.onec_user ?? (ctx.onec_login ? `token:${ctx.onec_login}` : serviceLogin()),
       ...(ctx.agent ? { agent: ctx.agent } : {}),
       client: ctx.client,
       tool,

@@ -2,7 +2,7 @@
 //  • люди (без ru.letspack/onec_user) — Basic сервисной учётки, как раньше;
 //  • агент — Bearer JWT RS256 на своего пользователя ИБ, подпись проверяется открытым ключом;
 //  • fail-closed: пользователя нет в ONEC_JWT_USERS / нет ключа — запроса в 1С нет вообще;
-//  • агенту нельзя удалить и поставить/снять пометку удаления; проводить можно (Антон 10.12.2026).
+//  • агенту можно всё, что разрешают его роли в 1С (10.12.2026); люди — по UPN MS365 (эмитент ms365).
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -131,20 +131,59 @@ describe("per-call 1C user (JWT) for AI agents", () => {
     expect(calls.some((c) => c.method === "POST")).toBe(true);
   });
 
-  for (const [tool, args] of [
-    ["delete_document", { document_type: "ЗаказКлиента", ref_key: GUID }],
-    ["set_deletion_mark", { entity: "Document_ЗаказКлиента", ref_key: GUID, mark: true }],
-    ["update_document", { document_type: "ЗаказКлиента", ref_key: GUID, data: { DeletionMark: true } }],
-    ["create_document", { document_type: "ЗаказКлиента", data: { DeletionMark: false } }],
-  ] as const) {
-    it(`agent is refused: ${tool} ${JSON.stringify(args).slice(0, 60)}`, async () => {
-      const calls = mockOneC();
-      const client = await connect();
-      const r = await client.callTool({ name: tool, arguments: args as Record<string, unknown>, _meta: AGENT });
-      expect(text(r)).toMatch(/агент/i);
-      expect(calls.filter((c) => c.method !== "GET")).toHaveLength(0);
+  it("agent may set deletion mark and delete (владелец 10.12.2026)", async () => {
+    const calls = mockOneC();
+    const client = await connect();
+    await client.callTool({ name: "set_deletion_mark", arguments: { entity: "Document_ЗаказКлиента", ref_key: GUID, mark: true }, _meta: AGENT });
+    await client.callTool({ name: "delete_document", arguments: { document_type: "ЗаказКлиента", ref_key: GUID }, _meta: AGENT });
+    expect(calls.some((c) => c.method === "PATCH" && (c.body ?? "").includes("DeletionMark"))).toBe(true);
+    expect(calls.some((c) => c.method === "DELETE")).toBe(true);
+  });
+
+  it("person (MS365 UPN from the gate) goes with a token of the people issuer, sub = UPN", async () => {
+    const calls = mockOneC();
+    const client = await connect();
+    await client.callTool({
+      name: "get_documents",
+      arguments: { document_type: "ЗаказКлиента", top: 1 },
+      _meta: { ...HUMAN, "ru.letspack/onec_login": "P.Hrebennikov@letspack.ru" },
     });
-  }
+    const auth = calls[0]?.auth ?? "";
+    expect(auth.startsWith("Bearer ")).toBe(true);
+    const [h, p, sg] = auth.slice(7).split(".");
+    expect(verify("sha256", Buffer.from(`${h}.${p}`), publicKey, Buffer.from(String(sg), "base64url"))).toBe(true);
+    const payload = JSON.parse(Buffer.from(String(p), "base64url").toString("utf8"));
+    expect(payload).toMatchObject({ iss: "aprovodka.letspack.ms365", sub: "p.hrebennikov@letspack.ru", aud: "ut-odata" });
+  });
+
+  it("person from a foreign domain never reaches 1C", async () => {
+    const calls = mockOneC();
+    const client = await connect();
+    const r = await client.callTool({
+      name: "get_documents",
+      arguments: { document_type: "ЗаказКлиента", top: 1 },
+      _meta: { ...HUMAN, "ru.letspack/onec_login": "someone@gmail.com" },
+    });
+    expect(calls).toHaveLength(0);
+    expect(text(r)).toMatch(/MS365/);
+  });
+
+  it("person rejected by 1C (401) gets a clear message, no fallback to the service account", async () => {
+    const calls: Array<{ auth: string }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+      calls.push({ auth: new Headers(init?.headers).get("Authorization") ?? "" });
+      return { ok: false, status: 401, statusText: "Unauthorized", text: async () => "Access denied", headers: new Map() };
+    }));
+    const client = await connect();
+    const r = await client.callTool({
+      name: "get_documents",
+      arguments: { document_type: "ЗаказКлиента", top: 1 },
+      _meta: { ...HUMAN, "ru.letspack/onec_login": "ivanov@letspack.ru" },
+    });
+    expect(text(r)).toMatch(/сопоставлен/);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((c) => c.auth.startsWith("Bearer "))).toBe(true);
+  });
 
   it("agent may post, unpost and change a posted document (Антон 10.12.2026)", async () => {
     const calls = mockOneC(true);

@@ -164,4 +164,26 @@ describe("бутстрап HTTP-транспорта", () => {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });
+  it("MCP_HTTP_SECRET: /mcp без секрета — 401, с секретом пускает, /health открыт", async () => {
+    process.env["MCP_HTTP_SECRET"] = "s3cr3t-for-test";
+    const httpServer = (await startHttp(createServer, { name: "aprovodka", version: VERSION, port: 0 })) as {
+      close(cb?: () => void): void; address(): { port: number } | string | null;
+    };
+    try {
+      const addr = httpServer.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } };
+      const h = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+      const no = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: h, body: JSON.stringify(init) });
+      expect(no.status).toBe(401);
+      const bad = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { ...h, "X-MCP-Secret": "wrong" }, body: JSON.stringify(init) });
+      expect(bad.status).toBe(401);
+      const ok = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { ...h, "X-MCP-Secret": "s3cr3t-for-test" }, body: JSON.stringify(init) });
+      expect(ok.status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
+    } finally {
+      delete process.env["MCP_HTTP_SECRET"];
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  });
 });
