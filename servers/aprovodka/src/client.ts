@@ -20,6 +20,17 @@ async function withOneCErrorEnrichment<T>(p: Promise<T>): Promise<T> {
   } catch (e) {
     const status = (e as { status?: unknown })?.status;
     const who = callIdentity();
+    const rawBody = String((e as { body?: unknown })?.body ?? "");
+    if (who && status === 400 && /User identification|Идентификация пользователя/i.test(rawBody)) {
+      // Токен принят по подписи, но 1С не нашла пользователя по sub: нет ключа сопоставления / не включён вход токеном.
+      const err = new Error(
+        `1С не нашла пользователя: ${who}. В 1С не настроен вход через Claude — у пользователя не включена ` +
+          "«Аутентификация токеном доступа» или нет ключа сопоставления с учёткой MS365. Обратитесь к администратору 1С. " +
+          "Запрос под общей учёткой не выполняется.",
+      ) as Error & { status?: number; onecDenied?: boolean };
+      err.status = 400;
+      throw err;
+    }
     if (who && (status === 401 || status === 403)) {
       // Под личным пользователем (человек/агент) 401 «Access denied» (код 20) от 1С — это почти всегда ПРАВА:
       // нет права на объект или RLS отсекает часть записей (OData не умеет «РАЗРЕШЕННЫЕ», запрос, задевший

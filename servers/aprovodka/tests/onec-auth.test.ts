@@ -226,4 +226,10 @@ describe("per-call 1C user (JWT) for AI agents", () => {
     expect(r2).toMatchObject({ count: null, partial: true, reason: "access_denied", counted_at_least: 0 });
     expect(pages).toBeGreaterThan(0);
   });
+  it("person unknown to 1C (400 User identification) gets a clear setup message", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 400, statusText: "Bad Request", text: async () => '{"exception":{"descr":"User identification is not completed"}}', headers: new Map() })));
+    const client = await connect();
+    const r = await client.callTool({ name: "get_documents", arguments: { document_type: "ЗаказКлиента", top: 1 }, _meta: { ...HUMAN, "ru.letspack/onec_login": "new.person@letspack.ru" } });
+    expect(text(r)).toMatch(/не нашла пользователя.*new\.person@letspack\.ru/);
+  });
 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.19.2
+
+### Patch Changes
+
+- Человек, которого 1С не нашла по токену (HTTP 400 «User identification…»), получает понятную ошибку «в 1С не настроен вход через Claude».
+
 ## 4.19.1
 
 ### Patch Changes
