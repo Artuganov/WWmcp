@@ -231,8 +231,10 @@ export function createServer(): McpServer {
   // Журнал аудита (ONEC_AUDIT_DIR): каждый зарегистрированный инструмент оборачивается
   // в withAudit — одна точка, ничего не забыть при добавлении инструмента. Пишущие
   // (зарегистрированные через writeTool ниже + approve/rollback) — fail-closed.
+  // Обёртка ставится всегда (и без журнала): она же кладёт в контекст пользователя 1С
+  // из _meta шлюза, под которым lib/onec-auth.ts выполнит запросы (ИИ-агенты).
   const writeNames = new Set<string>(["approve_write", "rollback_write"]);
-  if (auditEnabled()) {
+  {
     const rawTool = server.tool.bind(server) as (...a: unknown[]) => unknown;
     (server as unknown as { tool: (...a: unknown[]) => unknown }).tool = (...a: unknown[]) => {
       const name = String(a[0]);

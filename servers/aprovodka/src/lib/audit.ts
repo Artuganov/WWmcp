@@ -42,6 +42,13 @@ export const META_REQUEST_ID = "ru.letspack/request_id";
 export const META_SESSION = "ru.letspack/session";
 export const META_ADMIN = "ru.letspack/admin";
 export const META_LEVEL = "ru.letspack/level";
+/**
+ * Имя пользователя ИБ 1С, под которым выполнить вызов (ИИ-агент: «Агент продаж»). Шлюз ставит
+ * его только агентам; без ключа — сервисная учётка ONEC_LOGIN, как раньше. См. lib/onec-auth.ts.
+ */
+export const META_ONEC_USER = "ru.letspack/onec_user";
+/** Код ИИ-агента (sales, purchasing) — агенту нельзя проводить, удалять и ставить пометку удаления. */
+export const META_AGENT = "ru.letspack/agent";
 
 export type AuditStatus = "ok" | "error" | "denied" | "approval_required";
 
@@ -65,6 +72,10 @@ export interface AuditCtx {
   client: string | null;
   tool: string;
   writes: WriteNote[];
+  /** Пользователь ИБ, под которым идёт вызов (null — сервисная учётка). */
+  onec_user: string | null;
+  /** Код ИИ-агента или null. */
+  agent: string | null;
 }
 
 const als = new AsyncLocalStorage<AuditCtx>();
@@ -270,6 +281,8 @@ function buildCtx(tool: string, extra: Extra): AuditCtx {
     client: metaStr(meta, META_CLIENT),
     tool,
     writes: [],
+    onec_user: metaStr(meta, META_ONEC_USER),
+    agent: metaStr(meta, META_AGENT),
   };
 }
 
@@ -315,15 +328,17 @@ export function withAudit<P, R>(
   cb: (params: P, extra: Extra) => R | Promise<R>,
 ): (params: P, extra: Extra) => Promise<R> {
   return async (params: P, extra: Extra): Promise<R> => {
-    if (!auditEnabled()) return cb(params, extra);
     const ctx = buildCtx(tool, extra);
+    // Без журнала контекст всё равно нужен: по нему lib/onec-auth.ts выбирает пользователя 1С.
+    if (!auditEnabled()) return als.run(ctx, () => Promise.resolve(cb(params, extra)));
     const args = sanitizeForAudit(params ?? {});
     const base = {
       kind: "call",
       request_id: ctx.request_id,
       session_id: ctx.session_id,
       user: ctx.user,
-      user_1c: serviceLogin(),
+      user_1c: ctx.onec_user ?? serviceLogin(),
+      ...(ctx.agent ? { agent: ctx.agent } : {}),
       client: ctx.client,
       tool,
       write_tool: isWrite,

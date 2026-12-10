@@ -6,9 +6,10 @@
  * so tools/* can keep their signatures unchanged across the v1 → v2 migration.
  */
 
-import { BaseHttpClient, BasicAuthStrategy, createLogger } from "@theyahia/mcp-core";
+import { BaseHttpClient, createLogger } from "@theyahia/mcp-core";
 import { enrichOneCError } from "./lib/errors.js";
 import { guardWrite } from "./lib/write-safety.js";
+import { PerCallOneCAuth, assertAgentWrite } from "./lib/onec-auth.js";
 
 const logger = createLogger("aprovodka");
 
@@ -53,7 +54,8 @@ function createOneCClient(): BaseHttpClient {
     baseUrl: getBaseUrl(),
     timeout: 15_000,
     maxRetries: 3,
-    auth: new BasicAuthStrategy(login, password),
+    // Basic сервисной учётки; для ИИ-агента (пользователь 1С в _meta шлюза) — его токен доступа.
+    auth: new PerCallOneCAuth(login, password),
     logger,
     headers: { Accept: "application/json" },
   });
@@ -172,6 +174,7 @@ export async function oneCRawWrite(
   path: string,
   body?: unknown,
 ): Promise<unknown> {
+  await assertAgentWrite(method, path, body, oneCGet);
   return withOneCErrorEnrichment(limited(() => getClient().request({ method, path, body })));
 }
 
@@ -187,7 +190,10 @@ export async function oneCPost(path: string, body: unknown): Promise<unknown> {
 export async function oneCServicePost(path: string, body: unknown, timeout = 120_000): Promise<unknown> {
   return guardWrite(
     { method: "POST", path, body },
-    () => withOneCErrorEnrichment(limited(() => getClient().request({ method: "POST", path, body, timeout }))),
+    async () => {
+      await assertAgentWrite("POST", path, body, oneCGet);
+      return withOneCErrorEnrichment(limited(() => getClient().request({ method: "POST", path, body, timeout })));
+    },
     oneCGet,
   );
 }

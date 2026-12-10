@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.18.0
+
+### Minor Changes
+
+- ИИ-агенты ходят в 1С под своим пользователем ИБ (insider 10506, этап 2): шлюз mcp-gate кладёт в `_meta`
+  `ru.letspack/onec_user` (имя пользователя ИБ) и `ru.letspack/agent` (код агента). Запрос уходит с токеном
+  доступа 1С (JWT RS256, `sub` = имя пользователя ИБ, проверка — `<accessTokenAuthentication>` в default.vrd).
+  Настройка: `ONEC_JWT_KEY_FILE`, `ONEC_JWT_ISSUER`, `ONEC_JWT_AUDIENCE`, `ONEC_JWT_USERS`, `ONEC_JWT_TTL`.
+  Fail-closed: пользователя нет в `ONEC_JWT_USERS` или нет ключа — запрос в 1С не выполняется.
+  Люди (без `onec_user`) — по-прежнему Basic сервисной учётки.
+- Агенту запрещены в нижней точке записи: проведение/отмена (`/Post`, `/Unpost`), DELETE, поля
+  `DeletionMark`/`Posted` в теле, изменение проведённого документа.
+- В журнале аудита `user_1c` = фактический пользователь 1С, `agent` = код агента.
+
 ## 4.17.0
 
 ### Minor Changes
