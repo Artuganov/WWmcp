@@ -2,7 +2,7 @@
 //  • люди (без ru.letspack/onec_user) — Basic сервисной учётки, как раньше;
 //  • агент — Bearer JWT RS256 на своего пользователя ИБ, подпись проверяется открытым ключом;
 //  • fail-closed: пользователя нет в ONEC_JWT_USERS / нет ключа — запроса в 1С нет вообще;
-//  • агенту нельзя провести, отменить проведение, удалить, поставить пометку удаления, менять проведённый.
+//  • агенту нельзя удалить и поставить/снять пометку удаления; проводить можно (Антон 10.12.2026).
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -132,12 +132,10 @@ describe("per-call 1C user (JWT) for AI agents", () => {
   });
 
   for (const [tool, args] of [
-    ["post_document", { document_type: "ЗаказКлиента", ref_key: GUID }],
-    ["unpost_document", { document_type: "ЗаказКлиента", ref_key: GUID }],
     ["delete_document", { document_type: "ЗаказКлиента", ref_key: GUID }],
     ["set_deletion_mark", { entity: "Document_ЗаказКлиента", ref_key: GUID, mark: true }],
-    ["create_document", { document_type: "ЗаказКлиента", data: { Posted: true } }],
     ["update_document", { document_type: "ЗаказКлиента", ref_key: GUID, data: { DeletionMark: true } }],
+    ["create_document", { document_type: "ЗаказКлиента", data: { DeletionMark: false } }],
   ] as const) {
     it(`agent is refused: ${tool} ${JSON.stringify(args).slice(0, 60)}`, async () => {
       const calls = mockOneC();
@@ -148,27 +146,20 @@ describe("per-call 1C user (JWT) for AI agents", () => {
     });
   }
 
-  it("agent may not change a posted document, may change a draft", async () => {
-    let calls = mockOneC(true);
-    let client = await connect();
-    let r = await client.callTool({
+  it("agent may post, unpost and change a posted document (Антон 10.12.2026)", async () => {
+    const calls = mockOneC(true);
+    const client = await connect();
+    await client.callTool({ name: "post_document", arguments: { document_type: "ЗаказКлиента", ref_key: GUID }, _meta: AGENT });
+    await client.callTool({ name: "unpost_document", arguments: { document_type: "ЗаказКлиента", ref_key: GUID }, _meta: AGENT });
+    await client.callTool({
       name: "update_document",
       arguments: { document_type: "ЗаказКлиента", ref_key: GUID, data: { Комментарий: "x" } },
       _meta: AGENT,
     });
-    expect(text(r)).toMatch(/проведён/);
-    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
-
-    vi.unstubAllGlobals();
-    resetClient();
-    calls = mockOneC(false);
-    client = await connect();
-    r = await client.callTool({
-      name: "update_document",
-      arguments: { document_type: "ЗаказКлиента", ref_key: GUID, data: { Комментарий: "x" } },
-      _meta: AGENT,
-    });
+    expect(calls.some((c) => c.method === "POST" && c.url.includes("/Post"))).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.url.includes("/Unpost"))).toBe(true);
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+    expect(calls.every((c) => c.auth.startsWith("Bearer "))).toBe(true);
   });
 
   it("human may still post (unchanged behaviour)", async () => {

@@ -18,9 +18,8 @@
  *   ONEC_JWT_USERS      имена пользователей ИБ через запятую, которым можно выпускать токен.
  *   ONEC_JWT_TTL        время жизни токена, с (по умолчанию 600).
  *
- * Плюс запреты для агента (`ru.letspack/agent` или onec_user): проводить, отменять проведение,
- * удалять, ставить/снимать пометку удаления и менять проведённые документы нельзя — проверка
- * в самой нижней точке записи (client.ts → assertAgentWrite), обойти другим инструментом нельзя.
+ * Плюс запреты для агента (`ru.letspack/agent` или onec_user): удалять и ставить/снимать пометку удаления
+ * нельзя — проверка в самой нижней точке записи (client.ts → assertAgentWrite). Проведение разрешено (10.12.2026).
  */
 
 import { createPrivateKey, randomUUID, sign, type KeyObject } from "node:crypto";
@@ -125,44 +124,30 @@ export function agentCall(): { agent: string; user: string | null } | null {
   return { agent: ctx.agent ?? ctx.onec_user ?? "agent", user: ctx.onec_user };
 }
 
-const FORBIDDEN_FIELDS = ["DeletionMark", "Posted"];
+// Антон 10.12.2026 17:31: «Проведение агентам разрешено, отдельно запрещать не нужно». Пометка удаления и удаление
+// пока закрыты (решения не было) — обратимо снимается здесь и в шлюзе (AGENT_FORBIDDEN_TOOLS).
+const FORBIDDEN_FIELDS = ["DeletionMark"];
 
 /**
- * Запреты для агента в нижней точке записи. readPosted — чтение признака Posted документа.
- * Бросает ошибку — запись не выполняется.
+ * Запреты для агента в нижней точке записи: удаление (DELETE) и пометка удаления (поле DeletionMark).
+ * Проведение, отмена проведения и правка проведённых документов разрешены. Бросает ошибку — запись не выполняется.
  */
 export async function assertAgentWrite(
   method: "POST" | "PATCH" | "DELETE",
-  path: string,
+  _path: string,
   body: unknown,
-  readPosted: (path: string) => Promise<unknown>,
+  _readPosted?: (path: string) => Promise<unknown>,
 ): Promise<void> {
   const a = agentCall();
   if (!a) return;
   const who = `ИИ-агент (${a.user ?? a.agent})`;
-  const bare = decodeURIComponent(path.split("?")[0] ?? "");
   if (method === "DELETE") {
     throw new Error(`${who}: удаление объектов 1С агенту запрещено. Оставьте задачу человеку.`);
-  }
-  if (/\)\/(Post|Unpost)$/i.test(bare)) {
-    throw new Error(`${who}: проведение и отмена проведения документов агенту запрещены — документ остаётся черновиком, проведёт человек.`);
   }
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const bad = FORBIDDEN_FIELDS.filter((f) => f in (body as Record<string, unknown>));
     if (bad.length) {
-      throw new Error(`${who}: поля ${bad.join(", ")} агенту менять нельзя (пометка удаления и проведение — только человек).`);
-    }
-  }
-  // Изменение существующего документа: только непроведённого (запись проведённого = перепроведение).
-  const m = /^\/odata\/standard\.odata\/(Document_[^(/]+)\(guid'([0-9a-fA-F-]{36})'\)$/.exec(bare);
-  if (method === "PATCH" && m) {
-    const entity = m[1] as string;
-    const ref = m[2] as string;
-    const doc = (await readPosted(
-      `/odata/standard.odata/${encodeURIComponent(entity)}(guid'${ref}')?$format=json&$select=Posted`,
-    )) as Record<string, unknown> | null;
-    if (doc?.["Posted"] === true) {
-      throw new Error(`${who}: документ ${entity} ${ref} проведён — менять проведённые документы агенту нельзя. Оставьте задачу человеку.`);
+      throw new Error(`${who}: пометку удаления (${bad.join(", ")}) агенту ставить и снимать нельзя — только человек.`);
     }
   }
 }

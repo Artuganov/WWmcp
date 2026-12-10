@@ -8,14 +8,14 @@
     "source": "github",
     "subfolder": "servers/aprovodka"
   },
-  "version": "4.18.0",
+  "version": "4.18.1",
   "websiteUrl": "https://github.com/theYahia/aprovodka",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@theyahia/aprovodka",
-      "version": "4.18.0",
+      "version": "4.18.1",
       "transport": {
         "type": "stdio"
       },
