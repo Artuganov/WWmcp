@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.21.0
+
+### Minor Changes
+
+- Типовые отчёты 1С (insider 10506, этап 3): `list_reports` (список отчётов на СКД с правом у текущего пользователя;
+  `report=` — варианты, параметры, поля отбора) и `run_report` (штатное формирование `СкомпоноватьРезультат` в HTTP-сервисе
+  расширения `/hs/aprovodka`, `ONEC_REPORTS_SERVICE`; период/параметры/отборы; ответ — строки ячеек с лимитом `max_rows`
+  и `truncated` или xlsx по ссылке temp-downloads). Под пользователем 1С вызывающего (токен доступа). `ONEC_REPORT_TIMEOUT_MS` (300 с).
+- `oneCServiceRead` — POST в HTTP-сервис только для чтения (мимо write-safety, без повтора).
+
 ## 4.19.2
 
 ### Patch Changes

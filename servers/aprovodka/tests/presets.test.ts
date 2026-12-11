@@ -20,7 +20,7 @@ const TOOL_NAMES = new Set([
   "unpost_document", "delete_document", "get_document_lines", "send_rfq",
   "append_document_lines", "replace_document_lines", "fill_purchase_by_documents", "fill_customs_declaration", "bank_statements_start", "bank_statements_sms", "list_bank_accounts", "get_bank_sync_status",
   "get_register", "write_information_register", "get_accumulation_balance",
-  "get_report", "odata_query", "get_constant", "set_constant",
+  "get_report", "list_reports", "run_report", "odata_query", "get_constant", "set_constant",
   "get_accounting_register", "get_accounting_balance", "get_config_preset",
   "find_by_description", "get_by_key", "count_entities", "set_deletion_mark",
   "get_recent_documents",

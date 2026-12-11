@@ -236,6 +236,14 @@ export async function oneCServicePost(path: string, body: unknown, timeout = wri
   );
 }
 
+/**
+ * POST в HTTP-сервис ТОЛЬКО ДЛЯ ЧТЕНИЯ (формирование отчёта): мимо write-safety и без повтора.
+ * Не использовать для того, что пишет в базу, — для записи есть oneCServicePost.
+ */
+export async function oneCServiceRead(path: string, body: unknown, timeout = 120_000): Promise<unknown> {
+  return withOneCErrorEnrichment(limited(() => getClient().request({ method: "POST", path, body, timeout })));
+}
+
 export async function oneCPatch(path: string, body: unknown): Promise<unknown> {
   return guardWrite({ method: "PATCH", path, body }, () => oneCRawWrite("PATCH", path, body), oneCGet);
 }

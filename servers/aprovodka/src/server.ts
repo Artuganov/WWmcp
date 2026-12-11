@@ -38,6 +38,7 @@ import {
   getAccumulationBalanceSchema, handleGetAccumulationBalance,
 } from "./tools/registers.js";
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
+import { listReportsSchema, handleListReports, runReportSchema, handleRunReport } from "./tools/typical-reports.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
   fillPurchaseByDocumentsSchema, handleFillPurchaseByDocuments,
@@ -160,7 +161,7 @@ export const MODULE_TOOL_COUNTS = {
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
   documents: 16,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
-  reports: 1,     // get_report
+  reports: 3,     // get_report + list_reports + run_report
   odata: 1,       // odata_query
   constants: 2,   // get_constant + set_constant
   accounting: 2,  // get_accounting_register + get_accounting_balance
@@ -574,6 +575,30 @@ export function createServer(): McpServer {
       getReportSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleGetReport(params) }],
+      })),
+    );
+
+    server.tool(
+      "list_reports",
+      "Типовые отчёты 1С, доступные ТЕКУЩЕМУ пользователю 1С (его права): без аргументов или search — список " +
+      "{report, title}; report=Имя — варианты, параметры (имя, тип, обязательность) и поля отбора этого отчёта. " +
+      "Дальше — run_report.",
+      listReportsSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleListReports(params) }],
+      })),
+    );
+
+    server.tool(
+      "run_report",
+      "Сформировать типовой отчёт 1С штатно (как кнопка «Сформировать», с логикой модуля отчёта) под текущим " +
+      "пользователем 1С: вариант, период {from,to} или {date}, параметры, отборы (ссылки — GUID, ИНН или " +
+      "наименование). Ответ rows — строки ячеек табличного документа (лимит max_rows, по умолчанию 2000, флаг " +
+      "truncated); format=xlsx — файл по ссылке на час. Цифры совпадают с интерфейсом 1С — для взаиморасчётов, " +
+      "остатков, выручки и себестоимости используйте его, а не самостоятельные запросы к регистрам.",
+      runReportSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleRunReport(params) }],
       })),
     );
   }

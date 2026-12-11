@@ -1,6 +1,6 @@
 {
   "name": "@theyahia/aprovodka",
-  "version": "4.20.1",
+  "version": "4.21.0",
   "description": "1C:Enterprise (1С:Предприятие) for AI agents: read and post documents, catalog CRUD, accounting and accumulation balances, OData queries (40 tools, Russia)",
   "type": "module",
   "main": "dist/index.js",
