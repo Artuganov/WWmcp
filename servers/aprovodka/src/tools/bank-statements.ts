@@ -44,6 +44,24 @@ function bankService(): string {
   return "/" + raw.replace(/^\/+|\/+$/g, "");
 }
 
+export const listBankAccountsSchema = z.object({
+  include_closed: z.boolean().optional().default(false).describe("Показать и закрытые счета."),
+});
+
+export const getBankSyncStatusSchema = z.object({
+  job_id: z.string().uuid().describe("job_id из ответа bank_statements_start / bank_statements_sms."),
+});
+
+/** Счета банков организаций со способом обмена (directbank / file), датой последней выписки, SMS и паролем. Только чтение. */
+export async function handleListBankAccounts(p: z.infer<typeof listBankAccountsSchema>): Promise<string> {
+  const r = await oneCGet(`${bankService()}/accounts${p.include_closed ? "?all=1" : ""}`, { timeout: 60_000 });
+  return JSON.stringify(r);
+}
+
+export async function handleGetBankSyncStatus(p: z.infer<typeof getBankSyncStatusSchema>): Promise<string> {
+  return job(p.job_id);
+}
+
 async function job(jobId: string): Promise<string> {
   const r = await oneCGet(`${bankService()}/job?id=${encodeURIComponent(jobId)}&wait=50`, { timeout: 120_000 });
   return JSON.stringify(r);

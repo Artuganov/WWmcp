@@ -46,6 +46,8 @@ import {
 import {
   bankStatementsStartSchema, handleBankStatementsStart,
   bankStatementsSmsSchema, handleBankStatementsSms,
+  listBankAccountsSchema, handleListBankAccounts,
+  getBankSyncStatusSchema, handleGetBankSyncStatus,
 } from "./tools/bank-statements.js";
 import {
   appendDocumentLinesSchema, handleAppendDocumentLines,
@@ -156,7 +158,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 14,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms
+  documents: 16,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 1,     // get_report
   odata: 1,       // odata_query
@@ -484,6 +486,26 @@ export function createServer(): McpServer {
       fillCustomsDeclarationSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleFillCustomsDeclaration(params) }],
+      })),
+    );
+    server.tool(
+      "list_bank_accounts",
+      "Банковские счета организаций 1С УТ: банк (БИК), номер, валюта, способ обмена (directbank — 1С:ДиректБанк, file — " +
+      "только файлом), даты последней загруженной выписки; для ДиректБанка — требует ли банк SMS и сохранён ли у текущего " +
+      "пользователя пароль для Claude. Только чтение.",
+      listBankAccountsSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleListBankAccounts(params) }],
+      })),
+    );
+    server.tool(
+      "get_bank_sync_status",
+      "Статус загрузки выписок ДиректБанка по job_id (из bank_statements_start/sms): running/done, по каждому счёту — " +
+      "создано, уже было загружено, созданные документы (ссылки), требующие внимания (контрагент не определён и т.п.), " +
+      "ошибки банка дословно. Только чтение.",
+      getBankSyncStatusSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleGetBankSyncStatus(params) }],
       })),
     );
     writeTool(

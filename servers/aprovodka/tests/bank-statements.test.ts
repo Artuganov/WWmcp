@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   handleBankStatementsStart, handleBankStatementsSms, bankStatementsSmsSchema,
+  handleListBankAccounts, handleGetBankSyncStatus,
 } from "../src/tools/bank-statements.js";
 import { resetClient } from "../src/client.js";
 import { sanitizeForAudit } from "../src/lib/audit.js";
@@ -72,5 +73,14 @@ describe("bank_statements_*", () => {
     expect(body["sms_codes"]).toBe("***");
     expect(JSON.stringify(body)).not.toMatch(/"2"/);
     expect(body["action"]).toBe("sms");
+  });
+
+  it("list_bank_accounts: GET /hs/lpbank/accounts (+all=1), get_bank_sync_status: GET /job", async () => {
+    const fn = mockFetch({ ok: true, accounts: [] });
+    await handleListBankAccounts({ include_closed: true });
+    expect(String(fn.mock.calls[0]![0])).toContain("/hs/lpbank/accounts?all=1");
+    expect(fn.mock.calls[0]![1]?.method ?? "GET").toBe("GET");
+    await handleGetBankSyncStatus({ job_id: "0f0e8d6a-1111-4222-8333-944455556666" });
+    expect(String(fn.mock.calls[1]![0])).toContain("/hs/lpbank/job?id=0f0e8d6a-1111-4222-8333-944455556666");
   });
 });
