@@ -117,7 +117,8 @@ function serviceLogin(): string {
 // Маскирование аргументов
 // ──────────────────────────────────────────────────────────────
 
-const SECRET_KEY_RE = /(pass(word)?|пароль|secret|token|authorization|api[_-]?key|cookie|credential)/i;
+// sms|otp — коды из SMS (bank_statements_sms: sms_code, codes/sms_codes), #qg7oh
+const SECRET_KEY_RE = /(pass(word)?|пароль|secret|token|authorization|api[_-]?key|cookie|credential|sms|otp|^codes$)/i;
 /** Ключи, в которых лежит содержимое файла — пишем только размер и sha256. */
 const CONTENT_KEY_RE = /(base64|content|file_data|data_url|bytes|binary)$/i;
 const BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
@@ -136,6 +137,8 @@ function digest(s: string): { bytes: number; sha256: string } {
 export function sanitizeForAudit(v: unknown, key = "", depth = 0): unknown {
   if (depth > 8) return "[depth]";
   if (v === null || v === undefined) return v ?? null;
+  // секретный ключ с вложенным объектом (codes {БИК: код}) — маскируем целиком
+  if (key && typeof v === "object" && SECRET_KEY_RE.test(key)) return "***";
   if (typeof v === "string") {
     if (key && SECRET_KEY_RE.test(key)) return "***";
     if ((key && CONTENT_KEY_RE.test(key) && v.length > 64) || (v.length > 256 && BASE64_RE.test(v))) {

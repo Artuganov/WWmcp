@@ -44,6 +44,10 @@ import {
   fillCustomsDeclarationSchema, handleFillCustomsDeclaration,
 } from "./tools/lpz-fill.js";
 import {
+  bankStatementsStartSchema, handleBankStatementsStart,
+  bankStatementsSmsSchema, handleBankStatementsSms,
+} from "./tools/bank-statements.js";
+import {
   appendDocumentLinesSchema, handleAppendDocumentLines,
   replaceDocumentLinesSchema, handleReplaceDocumentLines,
 } from "./tools/document-lines.js";
@@ -152,7 +156,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 12,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration
+  documents: 14,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 1,     // get_report
   odata: 1,       // odata_query
@@ -170,7 +174,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 10,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_*
+  documents: 12,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_* + bank_statements_*
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -480,6 +484,31 @@ export function createServer(): McpServer {
       fillCustomsDeclarationSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleFillCustomsDeclaration(params) }],
+      })),
+    );
+    writeTool(
+      "bank_statements_start",
+      "«Загрузи выписку через ДиректБанк» (1С УТ): по всем действующим настройкам 1С:ДиректБанк входит в банк под " +
+      "паролем, который пользователь сам сохранил в 1С кнопкой «Пароль банка для Claude» (пароль в чат НЕ просить), " +
+      "запрашивает выписки по рублёвым счетам с даты последней загрузки по сегодня и загружает их в поступления/списания " +
+      "БЕЗ проведения (автор — пользователь, под которым идёт вызов; уже загруженные не дублируются). Если банк прислал " +
+      "SMS — статус sms_required с маской телефона: спросите код у пользователя и вызовите bank_statements_sms. " +
+      "need_password — пароль не сохранён, передайте пользователю инструкцию из message. dry_run=true — только что " +
+      "настроено, без обращения к банку. Ответ по каждому банку и счёту: создано документов, уже было загружено, ошибки " +
+      "банка дословно. Ожидание выписок банка — до нескольких минут: при state=running повторите с job_id.",
+      bankStatementsStartSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleBankStatementsStart(params) }],
+      })),
+    );
+    writeTool(
+      "bank_statements_sms",
+      "Второй шаг загрузки выписок ДиректБанка: код из SMS, который пользователь получил после bank_statements_start " +
+      "(sms_code — если код ждёт один банк, codes {БИК: код} — если несколько). Завершает вход в банк, запрашивает и " +
+      "загружает выписки без проведения. Код не повторяйте в ответе пользователю. При state=running — повторите с job_id.",
+      bankStatementsSmsSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleBankStatementsSms(params) }],
       })),
     );
   }
