@@ -39,6 +39,7 @@ import {
 } from "./tools/registers.js";
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
 import { listReportsSchema, handleListReports, runReportSchema, handleRunReport } from "./tools/typical-reports.js";
+import { moveMailSchema, handleMoveMail, loadStatementSchema, handleLoadStatement } from "./tools/mail-statements.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
   fillPurchaseByDocumentsSchema, handleFillPurchaseByDocuments,
@@ -159,7 +160,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 16,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status
+  documents: 18,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status + move_mail_to_folder + load_statement_file
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 3,     // get_report + list_reports + run_report
   odata: 1,       // odata_query
@@ -177,7 +178,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 12,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_* + bank_statements_*
+  documents: 14,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_* + bank_statements_* + move_mail_to_folder + load_statement_file
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -487,6 +488,29 @@ export function createServer(): McpServer {
       fillCustomsDeclarationSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleFillCustomsDeclaration(params) }],
+      })),
+    );
+    writeTool(
+      "move_mail_to_folder",
+      "Перенести входящие письма (до 50) в папку той же учётной записи штатной командой 1С:CRM «Переместить в " +
+      "папку»: папка письма в 1С меняется сразу, на почтовом сервере письмо переедет при ближайшей загрузке почты " +
+      "(отложенная операция IMAP). Писать в регистры папок напрямую не нужно — это стирается синхронизацией. Папку " +
+      "«Удаленные» не принимает. Ответ: по каждому письму перенесено / уже в папке / ошибка 1С.",
+      moveMailSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleMoveMail(params) }],
+      })),
+    );
+    writeTool(
+      "load_statement_file",
+      "Загрузить выписку из файла 1CClientBankExchange (как форма «Загрузка выписки» КлиентБанка): только счета из " +
+      "accounts, остальные счета файла не трогаются; уже загруженное находится и не дублируется; остатки по данным " +
+      "выписки записываются; документы создаются НЕПРОВЕДЁННЫМИ. dry_run=true (по умолчанию) — только разобрать " +
+      "файл: период и число документов по счёту. Ответ: по каждому счёту документы (ссылки, номер, сумма, ошибки " +
+      "загрузки) или ошибка 1С. Счета ДиректБанка из файла не грузить.",
+      loadStatementSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleLoadStatement(params) }],
       })),
     );
     server.tool(
