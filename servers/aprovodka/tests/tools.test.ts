@@ -696,6 +696,23 @@ describe("entity name symmetry (normaliseEntity)", () => {
     expect(url).not.toContain("Catalog_ChartOfCharacteristicTypes_");
   });
 
+  it("Task_ in document/catalog tools is a clear error, not a 404 with a doubled prefix", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okJson({ value: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      handleGetDocuments({ document_type: "Task_ЗадачаИсполнителя", top: 10, skip: 0 }),
+    ).rejects.toThrow(/create_assign_task/);
+    await expect(
+      handleUpdateCatalogItem({
+        catalog_name: "BusinessProcess_Задание",
+        ref_key: "a3f9c64c-5e7b-11f1-9c84-12697d504859",
+        data: { Description: "x" },
+      }),
+    ).rejects.toThrow(/BusinessProcess_/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("handleGetRegister throws when register_name contradicts register_type", async () => {
     await expect(
       handleGetRegister({

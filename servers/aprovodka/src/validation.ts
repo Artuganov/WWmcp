@@ -54,7 +54,28 @@ export { ENTITY_PREFIXES } from "./lib/entity-prefixes.js";
  * `odata_query`, `batch_query`, `get_by_key`, `count_entities`, `describe_entity`.
  */
 export function normaliseEntity(prefix: string, name: string): string {
-  return name.startsWith(prefix) ? name : prefix + name;
+  if (name.startsWith(prefix)) return name;
+  const foreign = foreignPrefix(name, [prefix]);
+  if (foreign) throw new Error(foreignPrefixMessage(name, foreign, prefix));
+  return prefix + name;
+}
+
+/**
+ * Имя уже несёт ДРУГОЙ известный префикс (`Task_…` в инструмент документов) — это ошибка вызова,
+ * а не голое имя. Раньше префикс молча дописывался, и агент получал загадочный 404
+ * «Document_Task_ЗадачаИсполнителя entity is not found», после чего перебирал инструменты
+ * (ТЗ ЦБ-00000172445). Теперь — понятная ошибка с подсказкой, куда идти.
+ */
+function foreignPrefix(name: string, allowed: readonly string[]): string | undefined {
+  return ENTITY_PREFIXES.find((p) => !allowed.includes(p) && name.startsWith(p));
+}
+
+function foreignPrefixMessage(name: string, foreign: string, expected: string): string {
+  const hint = foreign === "Task_" || foreign === "BusinessProcess_"
+    ? "Задачи и бизнес-процессы aprovodka не создаёт и не правит: поручение сотруднику ставится через "
+      + "insider (`create_assign_task`, в том числе ключом ИИ-агента agk_), читать их — `odata_query`."
+    : "Для этого вида объектов — свой инструмент; читать любую сущность можно через `odata_query`.";
+  return `"${name}" — это ${foreign}…, а инструмент работает с ${expected}…. ${hint}`;
 }
 
 /**
@@ -66,7 +87,10 @@ export function normaliseEntity(prefix: string, name: string): string {
 export const REFERENCE_PREFIXES = ["Catalog_", "ChartOfCharacteristicTypes_", "ChartOfAccounts_", "ChartOfCalculationTypes_", "ExchangePlan_"] as const;
 
 export function normaliseReferenceEntity(name: string): string {
-  return REFERENCE_PREFIXES.some((p) => name.startsWith(p)) ? name : "Catalog_" + name;
+  if (REFERENCE_PREFIXES.some((p) => name.startsWith(p))) return name;
+  const foreign = foreignPrefix(name, REFERENCE_PREFIXES);
+  if (foreign) throw new Error(foreignPrefixMessage(name, foreign, "Catalog_"));
+  return "Catalog_" + name;
 }
 
 /**
