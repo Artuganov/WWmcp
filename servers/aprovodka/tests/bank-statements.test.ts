@@ -59,6 +59,16 @@ describe("bank_statements_*", () => {
     await expect(handleBankStatementsSms({})).rejects.toThrow(/sms_code/);
   });
 
+  it("sms с кодом и job_id: код уходит в банк, job_id не мешает (#qo4to, 14.12 код терялся)", async () => {
+    const fn = mockFetch({ ok: true, state: "done" });
+    await handleBankStatementsSms({ sms_code: "123456", job_id: "0f0e8d6a-1111-4222-8333-944455556666" });
+    const [url, init] = fn.mock.calls[0]!;
+    expect(String(url)).toContain("/hs/lpbank/run");
+    expect(JSON.parse(init.body)).toMatchObject({ action: "sms", sms_code: "123456" });
+    await handleBankStatementsSms({ job_id: "0f0e8d6a-1111-4222-8333-944455556666" });
+    expect(String(fn.mock.calls[1]![0])).toContain("/hs/lpbank/job?id=0f0e8d6a-1111-4222-8333-944455556666");
+  });
+
   it("схема отвергает мусор вместо кода", () => {
     expect(bankStatementsSmsSchema.safeParse({ sms_code: "12 34; drop" }).success).toBe(false);
     expect(bankStatementsSmsSchema.safeParse({ codes: { abc: "123456" } }).success).toBe(false);

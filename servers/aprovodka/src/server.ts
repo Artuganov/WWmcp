@@ -542,7 +542,8 @@ export function createServer(): McpServer {
       "SMS — статус sms_required с маской телефона: спросите код у пользователя и вызовите bank_statements_sms. " +
       "need_password — пароль не сохранён, передайте пользователю инструкцию из message. dry_run=true — только что " +
       "настроено, без обращения к банку. Ответ по каждому банку и счёту: создано документов, уже было загружено, ошибки " +
-      "банка дословно. Ожидание выписок банка — до нескольких минут: при state=running повторите с job_id.",
+      "банка дословно. Ожидание выписок банка — до нескольких минут: при state=running повторите с job_id (вызов сам ждёт " +
+      "до 50 с — сразу повторять можно).",
       bankStatementsStartSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleBankStatementsStart(params) }],
@@ -552,7 +553,8 @@ export function createServer(): McpServer {
       "bank_statements_sms",
       "Второй шаг загрузки выписок ДиректБанка: код из SMS, который пользователь получил после bank_statements_start " +
       "(sms_code — если код ждёт один банк, codes {БИК: код} — если несколько). Завершает вход в банк, запрашивает и " +
-      "загружает выписки без проведения. Код не повторяйте в ответе пользователю. При state=running — повторите с job_id.",
+      "загружает выписки без проведения. Код не повторяйте в ответе пользователю. job_id задания start сюда НЕ передавайте — " +
+      "только код. При state=running — повторите bank_statements_sms с одним job_id (без кода), вызов ждёт до 50 с.",
       bankStatementsSmsSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleBankStatementsSms(params) }],
