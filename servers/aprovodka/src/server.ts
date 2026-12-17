@@ -16,7 +16,7 @@ import {
   updateCatalogItemSchema, handleUpdateCatalogItem,
 } from "./tools/catalogs.js";
 import {
-  attachFileSchema, handleAttachFile,
+  attachFileSchema, handleAttachFile, createFileFolderSchema, handleCreateFileFolder,
   listAttachedFilesSchema, handleListAttachedFiles,
   getAttachedFileSchema, handleGetAttachedFile,
   findAttachedFilesSchema, handleFindAttachedFiles,
@@ -169,7 +169,7 @@ export const MODULE_TOOL_COUNTS = {
   shortcuts: 5,   // find_by_description + get_by_key + count_entities + set_deletion_mark + get_recent_documents
   batch: 3,       // batch_create_documents + batch_update_catalog_items + batch_query
   changes: 2,     // poll_changes_since + list_subscriptions
-  files: 6,       // attach_file + list/get/find_attached_files + export_attached_files + list_file_folders
+  files: 7,       // attach_file + create_file_folder + list/get/find_attached_files + export_attached_files + list_file_folders
 } as const;
 
 /**
@@ -183,7 +183,7 @@ export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_C
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
   batch: 2,      // batch_create_documents + batch_update_catalog_items
-  files: 1,      // attach_file
+  files: 2,      // attach_file + create_file_folder
 };
 
 export type ModuleName = keyof typeof MODULE_TOOL_COUNTS;
@@ -804,10 +804,24 @@ export function createServer(): McpServer {
       "у файлов папок создаётся версия. Раздел «Файлы»: owner_type = Catalog_ПапкиФайлов и folder_path " +
       "«Декларации соответствия/Поставщик/…» — недостающие папки создаются (create_folders=false — ошибка). " +
       "Тот же файл в папке уже есть — ошибка; on_conflict=new_version кладёт следующую версию, skip — пропускает. " +
-      "Параметр folder кладёт обычное вложение в папку карточки («Черновик», «Договор»).",
+      "Параметр folder кладёт обычное вложение в папку карточки владельца («Валютный контроль», «1. Для таможни»; " +
+      "вложенная — через «/»); с create_folders=true недостающая папка создаётся. Запись — под вашим пользователем 1С: " +
+      "нужны права на файлы этого владельца.",
       attachFileSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleAttachFile(params) }],
+      })),
+    );
+
+    writeTool(
+      "create_file_folder",
+      "Создать папку в карточке присоединённых файлов владельца — договора, документа, партнёра и т.п. " +
+      "(как кнопка «Создать папку» на вкладке файлов). Вложенная — через «/». Уже есть — возвращается " +
+      "существующая (existed=true), дубль не создаётся. Для раздела «Файлы» папки создаёт attach_file/folder_path. " +
+      "Запись идёт под вашим пользователем 1С через HTTP-сервис MCP_Файлы.",
+      createFileFolderSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleCreateFileFolder(params) }],
       })),
     );
 

@@ -79,9 +79,9 @@ describe("countRegisteredTools", () => {
     process.env = { ...originalEnv };
   });
 
-  it("default config = 53 tools (5 meta + 48 optional)", () => {
+  it("default config = 54 tools (5 meta + 49 optional)", () => {
     delete process.env["ONEC_SERVICES"];
-    expect(countRegisteredTools(getEnabledModules())).toBe(53);
+    expect(countRegisteredTools(getEnabledModules())).toBe(54);
   });
 
   it("ONEC_SERVICES=catalogs = 8 tools (5 meta + 3 catalog)", () => {
@@ -166,7 +166,7 @@ describe("ONEC_WRITE_MODE=deny", () => {
     "create_document", "update_document", "post_document", "unpost_document", "delete_document",
     "write_information_register", "set_constant", "set_deletion_mark",
     "batch_create_documents", "batch_update_catalog_items",
-    "attach_file", "send_rfq", "append_document_lines", "replace_document_lines",
+    "attach_file", "create_file_folder", "send_rfq", "append_document_lines", "replace_document_lines",
     "fill_purchase_by_documents", "fill_customs_declaration", "bank_statements_start", "bank_statements_sms",
   ];
 
@@ -201,7 +201,7 @@ describe("ONEC_WRITE_MODE=deny", () => {
       process.env["ONEC_WRITE_MODE"] = mode;
       const names = await listRegisteredTools();
       for (const w of WRITE_TOOLS) expect(names, mode).toContain(w);
-      expect(names.length, mode).toBe(mode === "off" ? 53 : 55);
+      expect(names.length, mode).toBe(mode === "off" ? 54 : 56);
       expect(names.length, mode).toBe(countRegisteredTools(getEnabledModules()));
     }
   });

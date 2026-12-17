@@ -210,7 +210,8 @@ export const attachFileSchema = z.object({
     "Ref_Key пользователя-автора. По умолчанию берётся из ONEC_FILES_AUTHOR_REF.",
   ),
   folder: z.string().optional().describe(
-    "Имя папки в карточке файлов владельца, например «Черновик». Папка должна уже существовать. " +
+    "Папка в карточке файлов владельца (договора, документа, партнёра…), например «Валютный контроль»; " +
+    "вложенная — через «/». Нет такой папки — ошибка со списком имеющихся, а с create_folders=true она создаётся. " +
     "В разделе «Файлы» (owner_type = Catalog_ПапкиФайлов) работает как folder_path.",
   ),
   folder_ref_key: refKeySchema.optional().describe(
@@ -220,8 +221,9 @@ export const attachFileSchema = z.object({
     "Только для owner_type = Catalog_ПапкиФайлов: путь папки в разделе «Файлы» через «/», " +
     "например «Декларации соответствия/Haide Packaging/Ламинат Haide PE». Недостающие папки создаются.",
   ),
-  create_folders: z.boolean().default(true).describe(
-    "Создавать недостающие папки folder_path. false — вместо создания вернуть ошибку.",
+  create_folders: z.boolean().optional().describe(
+    "Создавать недостающие папки. Раздел «Файлы» (folder_path): по умолчанию да. " +
+    "Папка в карточке владельца (folder): по умолчанию нет — передайте true, чтобы создать.",
   ),
   on_conflict: z.enum(["error", "new_version", "skip"]).optional().describe(
     "Файл с тем же именем у того же владельца уже есть: error — ошибка (по умолчанию для папок), " +
@@ -346,6 +348,19 @@ async function findSameName(
   return hit?.Ref_Key ?? null;
 }
 
+/**
+ * «Access violation!» — так платформа 1С в английской локали сеанса (вход по токену)
+ * называет «Нарушение прав доступа!». Без пояснения это выглядит как сбой сервера.
+ */
+export function explainServiceError(err: unknown, what: string): string {
+  const text = String(err ?? "");
+  if (/access violation|нарушение прав доступа/i.test(text)) {
+    return `${text} — у пользователя 1С, под которым идёт запрос, нет права ${what}. ` +
+      "Это не сбой: нужна роль в профиле доступа (для файлов договоров — МСПФ_ФайлыДоговоровКонтрагентов).";
+  }
+  return text;
+}
+
 /** HTTP-сервиса нет в базе: расширение не установлено или не опубликовано. */
 function isMissingService(e: unknown): boolean {
   return Boolean(e && typeof e === "object" && (e as { status?: number }).status === 404);
@@ -392,10 +407,148 @@ async function resolveFileFolder(
   const names = (all?.value ?? []).map((f) => f.Description).filter(Boolean);
   throw new Error(
     `Папка «${name}» у этого владельца не найдена.` +
-      (names.length
-        ? ` Есть такие: ${names.join(", ")}.`
-        : " Папок у него нет вообще — создайте её в 1С."),
+      (names.length ? ` Есть такие: ${names.join(", ")}.` : " Папок у него нет вообще.") +
+      " Создать — create_folders=true в attach_file или create_file_folder.",
   );
+}
+
+/**
+ * Папка (группа) в карточке файлов владельца по пути «А/Б» — запасной путь по
+ * OData, когда в базе старое расширение MCP_Файлы без /folder. Помеченные на
+ * удаление не считаются, имена без учёта регистра.
+ */
+async function resolveOwnerFolderOData(
+  filesCatalog: string,
+  ownerRef: string,
+  path: string,
+  opts: { create: boolean; author: string },
+): Promise<{ ref: string; created: string[] }> {
+  const parts = splitFolderPath(path);
+  const res = (await oneCGet(
+    buildODataPath(filesCatalog, {
+      $filter: `IsFolder eq true and ВладелецФайла_Key eq guid'${ownerRef}' and DeletionMark eq false`,
+      $select: "Ref_Key,Description,Parent_Key",
+      $top: "500",
+      $format: "json",
+    }),
+  )) as { value?: Array<{ Ref_Key: string; Description: string; Parent_Key?: string }> };
+  const folders = res?.value ?? [];
+  let parent = EMPTY_REF;
+  const created: string[] = [];
+  const walked: string[] = [];
+  for (const name of parts) {
+    walked.push(name);
+    const level = folders.filter((f) => (f.Parent_Key || EMPTY_REF) === parent);
+    const same = level.filter((f) => f.Description.trim().toLowerCase() === name.toLowerCase());
+    if (same.length > 1) throw new Error(`У этого владельца несколько папок «${walked.join("/")}» — передайте folder_ref_key`);
+    if (same.length === 1) {
+      parent = same[0].Ref_Key;
+      continue;
+    }
+    if (!opts.create) {
+      throw new Error(
+        `Папки «${walked.join("/")}» в карточке файлов нет.` +
+          (level.length ? ` На этом уровне есть: ${level.map((f) => f.Description).join(", ")}.` : "") +
+          " Создать — create_folders=true в attach_file или create_file_folder.",
+      );
+    }
+    const now = new Date();
+    const body: Record<string, unknown> = {
+      IsFolder: true,
+      Description: name,
+      Parent_Key: parent,
+      ВладелецФайла_Key: ownerRef,
+      ДатаСоздания: odataDate(now),
+      ДатаМодификацииУниверсальная: odataDate(now),
+      ИндексКартинки: "2",
+    };
+    if (opts.author) body.Автор_Key = opts.author;
+    const made = unwrapWrite(await oneCPost(buildODataPath(filesCatalog, { $format: "json" }), body)) as { Ref_Key?: string };
+    if (!made?.Ref_Key) throw new Error(`1С не вернула Ref_Key новой папки «${walked.join("/")}»`);
+    folders.push({ Ref_Key: made.Ref_Key, Description: name, Parent_Key: parent });
+    created.push(walked.join("/"));
+    parent = made.Ref_Key;
+  }
+  return { ref: parent, created };
+}
+
+/** Папка карточки владельца для обычного вложения (по OData): по ссылке, по имени/пути или никакая. */
+async function ownerFolderFor(
+  params: z.infer<typeof attachFileSchema>,
+  filesCatalog: string,
+  ownerRef: string,
+  author: string,
+): Promise<{ ref: string | null; created: string[] }> {
+  if (params.folder_ref_key) return { ref: params.folder_ref_key, created: [] };
+  if (!params.folder) return { ref: null, created: [] };
+  if (!params.folder.includes("/") && params.create_folders !== true) {
+    return { ref: await resolveFileFolder(filesCatalog, ownerRef, params.folder.trim()), created: [] };
+  }
+  return resolveOwnerFolderOData(filesCatalog, ownerRef, params.folder, { create: params.create_folders === true, author });
+}
+
+// ──────────────────────────────────────────────────────────────
+// create_file_folder
+// ──────────────────────────────────────────────────────────────
+
+export const createFileFolderSchema = z.object({
+  owner_type: ownerTypeSchema,
+  owner_ref_key: refKeySchema.describe("Ref_Key владельца (договора, документа, партнёра…)"),
+  folder: z.string().min(1).describe(
+    "Имя папки, например «Валютный контроль»; вложенная — через «/» («Валютный контроль/2026»). " +
+    "Недостающие звенья создаются, существующие переиспользуются.",
+  ),
+  author_ref_key: refKeySchema.optional().describe("Ref_Key пользователя-автора; по умолчанию — тот, под кем идёт запрос"),
+});
+
+export async function handleCreateFileFolder(params: z.infer<typeof createFileFolderSchema>): Promise<string> {
+  const filesCatalog = filesCatalogFor(params.owner_type);
+  if (filesCatalog === FOLDER_FILES) {
+    throw new Error("Для раздела «Файлы» (Catalog_ПапкиФайлов) папки создаёт attach_file с folder_path");
+  }
+  splitFolderPath(params.folder);
+  const service = filesService();
+  if (service) {
+    try {
+      const res = unwrapWrite(await oneCServicePost(`${service}/folder`, {
+        owner_type: params.owner_type,
+        owner_ref: params.owner_ref_key,
+        folder: params.folder,
+        create_folders: true,
+        ...(params.author_ref_key ? { author_ref: params.author_ref_key } : {}),
+      })) as Record<string, unknown> | string | null;
+      const out = (typeof res === "string" ? JSON.parse(res) : res) as Record<string, unknown> | null;
+      if (!out || out.ok !== true) {
+        throw new Error(`1С не создала папку: ${explainServiceError(out?.error ?? "пустой ответ сервиса", `добавлять папки в ${filesCatalog}`)}`);
+      }
+      const created = (out.created_folders as string[] | undefined) ?? [];
+      return JSON.stringify({
+        folder_ref_key: out.folder_ref,
+        files_catalog: out.files_catalog ?? filesCatalog,
+        owner_ref_key: params.owner_ref_key,
+        folder: params.folder,
+        created_folders: created,
+        existed: created.length === 0,
+        via: "hs",
+      });
+    } catch (e) {
+      if (!isMissingService(e)) throw e;
+      // Старое расширение без /folder — создаём группу по OData.
+    }
+  }
+  const r = await resolveOwnerFolderOData(filesCatalog, params.owner_ref_key, params.folder, {
+    create: true,
+    author: params.author_ref_key || DEFAULT_AUTHOR,
+  });
+  return JSON.stringify({
+    folder_ref_key: r.ref,
+    files_catalog: filesCatalog,
+    owner_ref_key: params.owner_ref_key,
+    folder: params.folder,
+    created_folders: r.created,
+    existed: r.created.length === 0,
+    via: "odata",
+  });
 }
 
 export async function handleAttachFile(params: z.infer<typeof attachFileSchema>): Promise<string> {
@@ -517,21 +670,34 @@ async function attachViaService(
     body.file_ref = ctx.existingRef;
     body.files_catalog = ctx.filesCatalog;
   }
+  // Папка карточки владельца: сервис (MCP_Файлы с 17.12.2026) находит/создаёт её
+  // штатно через справочник файлов владельца ДО записи файла и кладёт файл сразу туда.
+  const ownerFolder = ctx.filesCatalog !== FOLDER_FILES && !ctx.existingRef;
+  if (ownerFolder) {
+    if (params.folder_ref_key) body.folder_ref = params.folder_ref_key;
+    else if (params.folder) {
+      body.folder = params.folder;
+      body.create_folders = params.create_folders === true;
+    }
+  }
 
   const res = unwrapWrite(await oneCServicePost(`${service}/add`, body)) as Record<string, unknown> | string | null;
   const out = (typeof res === "string" ? JSON.parse(res) : res) as Record<string, unknown> | null;
   if (!out || out.ok !== true) {
-    throw new Error(`1С не приняла файл: ${String(out?.error ?? "пустой ответ сервиса")}`);
+    throw new Error(`1С не приняла файл: ${explainServiceError(out?.error ?? "пустой ответ сервиса", `добавлять файлы в ${ctx.filesCatalog}`)}`);
   }
   const fileRef = String(out.file_ref);
 
-  // Папка внутри карточки вложений (folder) — сервис о ней не знает, переносим сами.
   let folderKey: string | null = null;
-  if (ctx.filesCatalog !== FOLDER_FILES && !ctx.existingRef) {
-    folderKey = params.folder_ref_key ?? null;
-    if (!folderKey && params.folder) {
-      folderKey = await resolveFileFolder(ctx.filesCatalog, ctx.ownerRef, params.folder);
-    }
+  let createdFolders = ctx.createdFolders;
+  if (ownerFolder && "folder_ref" in out) {
+    folderKey = out.folder_ref ? String(out.folder_ref) : null;
+    createdFolders = [...createdFolders, ...((out.created_folders as string[] | undefined) ?? [])];
+  } else if (ownerFolder && (params.folder_ref_key || params.folder)) {
+    // Старое расширение о папках карточки не знает — переносим сами по OData.
+    const f = await ownerFolderFor(params, ctx.filesCatalog, ctx.ownerRef, ctx.author);
+    folderKey = f.ref;
+    createdFolders = [...createdFolders, ...f.created];
     if (folderKey) {
       await oneCPatch(buildKeyedPath(ctx.filesCatalog, fileRef, undefined, { $format: "json" }), { Parent_Key: folderKey });
     }
@@ -550,7 +716,7 @@ async function attachViaService(
     storage_type: out.storage_type || null,
     method: out.method ?? null,
     folder_ref_key: folderKey,
-    created_folders: ctx.createdFolders,
+    created_folders: createdFolders,
     via: "hs",
   });
 }
@@ -618,10 +784,8 @@ async function attachViaOData(
 
   // Папка. Без неё файл ляжет в корень карточки, и его придётся переносить
   // руками — отдельным запросом, которого у вызывающего может и не быть.
-  let folderKey: string | null = params.folder_ref_key ?? null;
-  if (!folderKey && params.folder) {
-    folderKey = await resolveFileFolder(filesCatalog, ownerRef, params.folder);
-  }
+  const folder = await ownerFolderFor(params, filesCatalog, ownerRef, author);
+  const folderKey = folder.ref;
   if (folderKey) card.Parent_Key = folderKey;
 
   const file = (await oneCPost(
@@ -650,6 +814,7 @@ async function attachViaOData(
     storage_reused: reused,
     storage_type: "ВИнформационнойБазе",
     folder_ref_key: folderKey,
+    created_folders: folder.created,
     via: "odata",
     note: "Расширение MCP_Файлы в базе не найдено: файл записан прямо в ИБ, текст не извлечён и в том не перенесён.",
   });
