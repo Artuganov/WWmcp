@@ -356,9 +356,9 @@ super-admin insider. Подтверждение записи по политик
 Типы: `denied` (отказ 1С или шлюза), `approval`, `burst` (больше `ONEC_ALERT_BURST_WRITES`, по умолчанию 50, пишущих
 вызовов за 10 минут от одного пользователя), `audit_fail` (журнал недоступен). Повтор одного типа по одному
 пользователю — не чаще `ONEC_ALERT_DEDUP_MIN` (10) минут в aprovodka и столько же в бэкенде.
-Бэкенд (`App\Support\AprovodkaAlerts`) шлёт личным сообщением в Teams (бот insider) super-admin'ам insider, а если
-алерт про ИИ-агента — ещё и владельцу агента. Список получателей можно заменить Setting `aprovodka_alert_user_ids`.
-Секретов в тексте нет (токены вырезаются и в aprovodka, и в бэкенде). Проверка: `php artisan aprovodka:alert-test --user=<id>`.
+Бэкенд (`App\Support\AprovodkaAlerts`) шлёт в технический канал Telegram (лог-бот, тот же, что системные оповещения;
+оттуда дублируется в канал Teams «Log»). Пользователям в insider техническое не показывается (владелец 24.12.2026).
+Секретов в тексте нет (токены вырезаются и в aprovodka, и в бэкенде). Проверка: `php artisan aprovodka:alert-test "<пометка>"`.
 
 ### Типовые отчёты
 

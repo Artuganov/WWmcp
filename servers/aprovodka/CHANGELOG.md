@@ -7,7 +7,7 @@
 - Журнал аудита (insider 10506, #q5gu7): отказы шлюза mcp-gate (уровень, чужой объект, пауза/лимит агента, служебный
   инструмент) пишутся в тот же JSONL — `POST /internal/audit` (core: `internalRoutes`, закрыт `MCP_HTTP_SECRET`),
   строка `source:"gate"`, `status:"denied"`, тот же алерт.
-- Алерты: в вебхук уходят поля `type, server, user, user_id, agent, tool` (бэкенд insider выбирает получателей),
+- Алерты: в вебхук уходят поля `type, server, user, user_id, agent, tool` (бэкенд insider собирает текст для технического канала Telegram),
   `ONEC_ALERT_WEBHOOK_SECRET` → заголовок `X-MCP-Secret`, дедуп `ONEC_ALERT_DEDUP_MIN` (10 мин) по типу + пользователю,
   токены из текста вырезаются.
 - Долгие отчёты: `run_report` ждёт `wait_seconds` (25 с), иначе `status:"running"` + `job_id`; новый `get_report_result(job_id)`.

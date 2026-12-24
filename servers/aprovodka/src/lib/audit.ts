@@ -20,7 +20,7 @@
  *   ONEC_ALERT_WEBHOOK        URL для алертов: POST form-urlencoded `message=<текст>` + поля
  *                             type, server, user, user_id, agent, tool (релей telegram.letspack.ru
  *                             понимает только message; бэкенд insider /api/mcp/gate/aprovodka-alert
- *                             по полям выбирает получателей — личные сообщения админам и владельцу агента).
+ *                             по полям собирает текст и шлёт в технический канал Telegram).
  *   ONEC_ALERT_WEBHOOK_SECRET если задан — уходит заголовком X-MCP-Secret (бэкенд сверяет с секретом
  *                             aprovodka из реестра MCP). На чужой URL секрет не задавать.
  *   ONEC_ALERT_DEDUP_MIN      одинаковый алерт (тип + пользователь) не чаще раза в N минут (по умолчанию 10).
