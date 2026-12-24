@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.24.0
+
+### Minor Changes
+
+- Журнал аудита (insider 10506, #q5gu7): отказы шлюза mcp-gate (уровень, чужой объект, пауза/лимит агента, служебный
+  инструмент) пишутся в тот же JSONL — `POST /internal/audit` (core: `internalRoutes`, закрыт `MCP_HTTP_SECRET`),
+  строка `source:"gate"`, `status:"denied"`, тот же алерт.
+- Алерты: в вебхук уходят поля `type, server, user, user_id, agent, tool` (бэкенд insider выбирает получателей),
+  `ONEC_ALERT_WEBHOOK_SECRET` → заголовок `X-MCP-Secret`, дедуп `ONEC_ALERT_DEDUP_MIN` (10 мин) по типу + пользователю,
+  токены из текста вырезаются.
+- Долгие отчёты: `run_report` ждёт `wait_seconds` (25 с), иначе `status:"running"` + `job_id`; новый `get_report_result(job_id)`.
+  Таймаут формирования по умолчанию 10 минут (`ONEC_REPORT_TIMEOUT_MS`).
+- README: раздел «Права и аудит»; `docs/letspack-шпаргалка-claude-1c.md` — шпаргалка сотрудникам и таблица отчётов первой волны.
+
 ## 4.23.0
 
 ### Minor Changes

@@ -15,6 +15,13 @@ export interface ServerConfig {
   /** Number of tools (shown in health endpoint) */
   toolCount?: number;
   logger?: Logger;
+  /**
+   * Служебные POST-обработчики `/internal/<имя>` (только HTTP-транспорт). Закрыты тем же
+   * MCP_HTTP_SECRET (X-MCP-Secret), что и /mcp; без секрета в env — всегда 403. Обработчик
+   * получает разобранное тело JSON и возвращает { status, body }. Пример: шлюз пишет свои
+   * отказы в журнал аудита aprovodka (insider 10506).
+   */
+  internalRoutes?: Record<string, (body: unknown) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown }>;
 }
 
 export interface HttpServerConfig {
@@ -100,6 +107,24 @@ export async function startHttp(
       const got = Buffer.from(String(req.headers["x-mcp-secret"] ?? ""));
       if (got.length === want.length && timingSafeEqual(got, want)) return next();
       res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "unauthorized" } });
+    });
+  }
+
+  // Служебные маршруты: только с секретом. Без MCP_HTTP_SECRET — закрыты (иначе любой с доступом к порту
+  // писал бы в журнал от чужого имени).
+  for (const [name, handler] of Object.entries(config.internalRoutes ?? {})) {
+    app.post(`/internal/${name}`, async (req: any, res: any) => {
+      if (!secret) return res.status(403).json({ ok: false, error: "MCP_HTTP_SECRET не задан — служебные маршруты закрыты" });
+      const { timingSafeEqual } = await import("node:crypto");
+      const want = Buffer.from(secret);
+      const got = Buffer.from(String(req.headers["x-mcp-secret"] ?? ""));
+      if (!(got.length === want.length && timingSafeEqual(got, want))) return res.status(401).json({ ok: false, error: "unauthorized" });
+      try {
+        const out = await handler(req.body);
+        res.status(out.status).json(out.body);
+      } catch (e) {
+        res.status(500).json({ ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
     });
   }
 

@@ -13,7 +13,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer, countRegisteredTools, getEnabledModules } from "../src/server.js";
 import { resetClient } from "../src/client.js";
 import { resetWriteSafetyState } from "../src/lib/write-safety.js";
-import { resetAuditState, sanitizeForAudit } from "../src/lib/audit.js";
+import { resetAuditState, sanitizeForAudit, recordGateEvent, scrubAlertText } from "../src/lib/audit.js";
 
 const GUID = "5c8d9e2f-1a2b-3c4d-5e6f-7a8b9c0d1e2f";
 const META = (user: string, admin = false) => ({
@@ -177,6 +177,55 @@ describe("audit journal (ONEC_AUDIT_DIR)", () => {
     expect(j.rows.every((r) => String(r["user"]).includes("ivanov"))).toBe(true);
     expect(j.rows.some((r) => r["status"] === "denied" && r["tool"] === "get_audit_log")).toBe(true);
     await client.close();
+  });
+
+  it("alert carries type/user/agent for the backend and the secret header; dedup by type + user", async () => {
+    const { fn } = mockOneC();
+    process.env["ONEC_ALERT_WEBHOOK"] = "http://alerts.test/send";
+    process.env["ONEC_ALERT_WEBHOOK_SECRET"] = "s3cr3t";
+    const client = await connect();
+    await client.callTool({ name: "get_audit_log", arguments: {}, _meta: META("ivanov@letspack.ru") });
+    await client.callTool({ name: "get_audit_log", arguments: {}, _meta: META("ivanov@letspack.ru") }); // тот же тип и человек — без алерта
+    const alerts = fn.mock.calls.filter((c) => String(c[0]) === "http://alerts.test/send");
+    expect(alerts).toHaveLength(1);
+    const init = alerts[0]![1] as { body: string; headers: Record<string, string> };
+    const form = new URLSearchParams(init.body);
+    expect(form.get("type")).toBe("denied");
+    expect(form.get("user")).toBe("ivanov@letspack.ru");
+    expect(form.get("tool")).toBe("get_audit_log");
+    expect(form.get("server")).toBe("ut");
+    expect(init.headers["X-MCP-Secret"]).toBe("s3cr3t");
+    await client.close();
+  });
+
+  it("gate denial (POST /internal/audit) lands in the same journal as denied + alert", () => {
+    const fn = vi.fn(async () => ({ ok: true, text: async () => "ok" }));
+    vi.stubGlobal("fetch", fn);
+    process.env["ONEC_ALERT_WEBHOOK"] = "http://alerts.test/send";
+    const out = recordGateEvent({
+      tool: "set_constant",
+      reason: "ИИ-агенту нельзя «set_constant» — служебный инструмент.",
+      user: "agent:sales",
+      user_id: "403",
+      agent: "sales",
+      onec_user: "Агент продаж",
+      request_id: "req-gate-1",
+      args: { name: "X", password: "p@ss" },
+      level: "write",
+      write_tool: true,
+    });
+    expect(out.status).toBe(200);
+    const row = readLines(dir).find((r) => r["request_id"] === "req-gate-1")!;
+    expect(row).toMatchObject({ kind: "call", source: "gate", status: "denied", tool: "set_constant", user: "agent:sales", user_1c: "Агент продаж", agent: "sales" });
+    expect((row["args"] as Record<string, unknown>)["password"]).toBe("***");
+    const alert = fn.mock.calls.find((c) => String((c as unknown[])[0]) === "http://alerts.test/send") as unknown[] | undefined;
+    expect(new URLSearchParams((alert![1] as { body: string }).body).get("agent")).toBe("sales");
+    expect(recordGateEvent({ reason: "x" }).status).toBe(400);
+  });
+
+  it("alert text never carries tokens", () => {
+    const s = scrubAlertText("Bearer abc.def-123 agk_ABCDEFGHijkl mcpa_0123456789abcdef eyJhbGciOiJSUzI1.eyJzdWIiOiJhYmMifQ.sig");
+    expect(s).not.toMatch(/abc\.def|ABCDEFGH|0123456789abcdef|eyJhbGci/);
   });
 
   it("tool counter includes get_audit_log", async () => {

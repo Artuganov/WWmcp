@@ -23,6 +23,7 @@ import {
   VERSION,
   unsupportedNodeMessage,
 } from "./server.js";
+import { recordGateEvent } from "./lib/audit.js";
 
 const nodeError = unsupportedNodeMessage(process.versions.node);
 if (nodeError) {
@@ -35,6 +36,8 @@ runServer(createServer, {
   version: VERSION,
   toolCount: countRegisteredTools(getEnabledModules()),
   logger,
+  // Отказы шлюза mcp-gate — в тот же журнал аудита (insider 10506). Закрыто X-MCP-Secret.
+  internalRoutes: { audit: (body: unknown) => recordGateEvent(body) },
 }).catch((error) => {
   logger.error("Fatal error", {
     error: error instanceof Error ? error.message : String(error),

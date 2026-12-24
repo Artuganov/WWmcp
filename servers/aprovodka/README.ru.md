@@ -311,6 +311,71 @@ REST API 1С:Предприятия использует HTTP Basic auth. Рек
 
 ---
 
+## Права и аудит (Let's Pack, insider 10506)
+
+Как aprovodka работает у нас: снаружи её не видно — все вызовы идут через шлюз `mcp-gate`
+(`onec.mcp.letspack.ru`, `bukh.…`, `zup.…`, `arenda.…`). Шлюз авторизует человека (вход MS365, OAuth) или
+ИИ-агента (ключ `agk_…` со страницы insider «ИИ-агенты») и передаёт личность в `params._meta`
+(`ru.letspack/*`). Порты aprovodka закрыты общим секретом `MCP_HTTP_SECRET` (заголовок `X-MCP-Secret`) и
+firewall'ом VM114.
+
+### Кто и с какими правами
+
+Итоговые права = права пользователя в 1С ∩ ограничения шлюза.
+
+| Уровень | Что делает |
+|---|---|
+| **1С** | Запрос идёт под пользователем ИБ вызывающего по токену доступа (JWT RS256, `lib/onec-auth.ts`): человек — `sub` = UPN MS365, пользователь находится по ключу сопоставления эмитента `aprovodka.letspack.ms365`; агент — `sub` = имя пользователя ИБ из allowlist `ONEC_JWT_USERS`. Роли, профили групп доступа и RLS — его, в журнале регистрации и истории версий 1С — он. Нет пользователя/ключа — 1С отвечает 400, aprovodka пишет «в 1С не настроен вход через Claude», под сервисной учёткой **не** идёт. |
+| **шлюз: уровень** | По пользователю × серверу в insider `/admin/mcp`: `off` / `read` / `write`. На `read` пишущих инструментов нет в `tools/list`. Классификация инструментов — реестр сервера (override → регулярки → write по умолчанию). |
+| **шлюз: объекты** | Человеку — правка/проведение/пометка только **своих** объектов (автор = его пользователь 1С), исключение — право `onec_edit_any`. Агенту — чужие только из `ai_agents_edit_any`, проведение только из `ai_agents_post_only`, без удаления при `ai_agents_no_delete`; пауза/стоп агента — на странице «ИИ-агенты». |
+| **служебные** | `get_audit_log` — только super-admin insider; `approve_write`, `rollback_write`, `set_constant` агентам закрыты. |
+
+Профили ТЗ (read / operator / accountant / admin) реализованы так: read = уровень `read`; operator/accountant —
+уровень `write` + роли пользователя в 1С (проведение решают его права 1С и `post_only` у агента); admin —
+super-admin insider. Подтверждение записи по политике (ТЗ 2.6) и список запретов 2.5 для людей в проде не включены:
+запись идёт сразу, защита — права 1С, «только свои объекты» и журнал (механизм approval из `write-safety.ts` в коде
+есть, `ONEC_WRITE_MODE` на проде не задан).
+
+### Журнал аудита
+
+- `ONEC_AUDIT_DIR` → `audit-YYYY-MM-DD.jsonl` (UTC, файлы 0600). На VM114: `/var/lib/aprovodka-audit/{rw,ro,bukh,zup,arenda}`.
+- Одна строка на каждый `tools/call`, включая чтение: `ts, request_id, session_id, user, user_1c, agent, client,
+  server, tool, args` (пароли/токены/коды SMS → `***`, содержимое файлов → размер + sha256), `status`
+  (ok / error / denied / approval_required), `error, duration_ms, result_size, write` (entity, Ref_Key, op_hash, поля).
+- **Fail-closed:** пишущий инструмент сначала пишет строку `phase:start`; не записалась — в 1С ничего не уходит.
+- **Отказы шлюза** (уровень, чужой объект, пауза/лимит агента, служебный инструмент) шлюз присылает в
+  `POST /internal/audit` (закрыт `X-MCP-Secret`) — строка `source:"gate"`, `status:"denied"` в том же файле.
+- Хранение: cron VM114 `aprovodka-audit-retention` — старше 90 дней gzip, старше 1100 дней удаляются. VM114 входит
+  в PBS (каждые 6 ч) и еженедельную копию в Selectel S3. Отдельной копии на NAS нет (решение владельца).
+- Чтение: инструмент `get_audit_log` (фильтры: даты, user, tool, entity, ref_key, status, request_id; до 2000 строк) или
+  `zcat`/`jq` на VM114.
+
+### Алерты
+
+`ONEC_ALERT_WEBHOOK` = `https://parts.mrkt.ru/api/mcp/gate/aprovodka-alert`, `ONEC_ALERT_WEBHOOK_SECRET` = секрет aprovodka.
+Типы: `denied` (отказ 1С или шлюза), `approval`, `burst` (больше `ONEC_ALERT_BURST_WRITES`, по умолчанию 50, пишущих
+вызовов за 10 минут от одного пользователя), `audit_fail` (журнал недоступен). Повтор одного типа по одному
+пользователю — не чаще `ONEC_ALERT_DEDUP_MIN` (10) минут в aprovodka и столько же в бэкенде.
+Бэкенд (`App\Support\AprovodkaAlerts`) шлёт личным сообщением в Teams (бот insider) super-admin'ам insider, а если
+алерт про ИИ-агента — ещё и владельцу агента. Список получателей можно заменить Setting `aprovodka_alert_user_ids`.
+Секретов в тексте нет (токены вырезаются и в aprovodka, и в бэкенде). Проверка: `php artisan aprovodka:alert-test --user=<id>`.
+
+### Типовые отчёты
+
+`list_reports` / `run_report` → HTTP-сервис `/hs/aprovodka/reports` расширения MCP_Файлы (только УТ), под
+пользователем 1С вызывающего. Долгие отчёты: `run_report` ждёт `wait_seconds` (25 с), не успел — `status:"running"`
+и `job_id`; результат — `get_report_result(job_id)`. Таймаут формирования в 1С — `ONEC_REPORT_TIMEOUT_MS` (10 мин).
+Задания живут в памяти процесса 30 минут, забрать может только тот же пользователь.
+
+### Ключ JWT: где и как сменить
+
+Ключ — VM114 `/opt/mcp/aprovodka/jwt/onec-jwt.key` (RSA 2048, 0400), публичная часть — в `default.vrd` публикаций
+1С на VM101 (`<accessTokenAuthentication>`, issuer `aprovodka.letspack` и `aprovodka.letspack.ms365`). Ротация:
+новый ключ → его публичную часть вторым `<issuer>` в default.vrd → `apachectl graceful` → подменить файл ключа →
+`docker compose up -d` → убрать старый `<issuer>`.
+
+---
+
 ## Демо-промпты
 
 Попробуйте эти запросы на естественном языке в своём MCP-клиенте:

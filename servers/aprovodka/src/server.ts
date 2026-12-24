@@ -38,7 +38,14 @@ import {
   getAccumulationBalanceSchema, handleGetAccumulationBalance,
 } from "./tools/registers.js";
 import { getReportSchema, handleGetReport } from "./tools/reports.js";
-import { listReportsSchema, handleListReports, runReportSchema, handleRunReport } from "./tools/typical-reports.js";
+import {
+  listReportsSchema,
+  handleListReports,
+  runReportSchema,
+  handleRunReport,
+  getReportResultSchema,
+  handleGetReportResult,
+} from "./tools/typical-reports.js";
 import { moveMailSchema, handleMoveMail, loadStatementSchema, handleLoadStatement } from "./tools/mail-statements.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
@@ -162,7 +169,7 @@ export const MODULE_TOOL_COUNTS = {
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
   documents: 18,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status + move_mail_to_folder + load_statement_file
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
-  reports: 3,     // get_report + list_reports + run_report
+  reports: 4,     // get_report + list_reports + run_report + get_report_result
   odata: 1,       // odata_query
   constants: 2,   // get_constant + set_constant
   accounting: 2,  // get_accounting_register + get_accounting_balance
@@ -621,10 +628,21 @@ export function createServer(): McpServer {
       "пользователем 1С: вариант, период {from,to} или {date}, параметры, отборы (ссылки — GUID, ИНН или " +
       "наименование). Ответ rows — строки ячеек табличного документа (лимит max_rows, по умолчанию 2000, флаг " +
       "truncated); format=xlsx — файл по ссылке на час. Цифры совпадают с интерфейсом 1С — для взаиморасчётов, " +
-      "остатков, выручки и себестоимости используйте его, а не самостоятельные запросы к регистрам.",
+      "остатков, выручки и себестоимости используйте его, а не самостоятельные запросы к регистрам. " +
+      "Долгий отчёт (дольше wait_seconds, по умолчанию 25 с) — ответ status=running и job_id, результат — get_report_result.",
       runReportSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleRunReport(params) }],
+      })),
+    );
+
+    server.tool(
+      "get_report_result",
+      "Результат долгого отчёта по job_id из run_report (status=running). Ждёт готовности до wait_seconds " +
+      "(по умолчанию 25 с); ещё не готов — снова status=running. Готовый результат отдаётся один раз, хранится 30 минут.",
+      getReportResultSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleGetReportResult(params) }],
       })),
     );
   }

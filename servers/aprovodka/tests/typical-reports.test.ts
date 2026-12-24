@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/server.js";
 import { resetClient } from "../src/client.js";
+import { resetReportJobs } from "../src/tools/typical-reports.js";
 
 async function connect() {
   const server = createServer();
@@ -55,6 +56,32 @@ describe("list_reports / run_report", () => {
     expect(calls[0]?.url).toContain("/hs/aprovodka/reports/run");
     expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({ report: "ВедомостьРасчетовСКлиентами", period: { date: "2026-11-30" } });
     expect(JSON.parse(text(r))).toMatchObject({ ok: true, rows: [["Партнер", "Долг"], ["ООО Ромашка", "100"]] });
+  });
+
+  it("long report: run_report answers job_id after wait_seconds, get_report_result returns the result once, only to its owner", async () => {
+    resetReportJobs();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+      bodies.push(String(init?.body ?? ""));
+      await gate;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, rows: [["Итого", "5"]] }), headers: new Map() };
+    }));
+    const c = await connect();
+    const meta = (u: string) => ({ "ru.letspack/user": u });
+    const first = JSON.parse(text(await c.callTool({ name: "run_report", arguments: { report: "ВаловаяПрибыль", wait_seconds: 0 }, _meta: meta("a@letspack.ru") })));
+    expect(first).toMatchObject({ ok: true, status: "running" });
+    expect(JSON.parse(bodies[0] ?? "{}").wait_seconds).toBeUndefined(); // в 1С служебное поле не уходит
+    const still = JSON.parse(text(await c.callTool({ name: "get_report_result", arguments: { job_id: first.job_id, wait_seconds: 0 }, _meta: meta("a@letspack.ru") })));
+    expect(still.status).toBe("running");
+    const alien = await c.callTool({ name: "get_report_result", arguments: { job_id: first.job_id, wait_seconds: 0 }, _meta: meta("b@letspack.ru") });
+    expect(alien.isError).toBe(true);
+    release();
+    const done = JSON.parse(text(await c.callTool({ name: "get_report_result", arguments: { job_id: first.job_id, wait_seconds: 5 }, _meta: meta("a@letspack.ru") })));
+    expect(done).toMatchObject({ ok: true, rows: [["Итого", "5"]] });
+    const again = await c.callTool({ name: "get_report_result", arguments: { job_id: first.job_id }, _meta: meta("a@letspack.ru") });
+    expect(again.isError).toBe(true);
   });
 
   it("run_report format=xlsx uploads the file and returns a link, not bytes", async () => {

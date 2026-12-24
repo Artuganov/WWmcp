@@ -17,8 +17,13 @@
  * Конфигурация (всё опционально; без ONEC_AUDIT_DIR журнал выключен, поведение прежнее):
  *   ONEC_AUDIT_DIR            каталог журнала: audit-YYYY-MM-DD.jsonl (UTC), файлы 0600.
  *   ONEC_AUDIT_SERVER         метка базы в строках: ut | bp | zup (по умолчанию "1c").
- *   ONEC_ALERT_WEBHOOK        URL для алертов: POST form-urlencoded `message=<текст>`
- *                             (формат релея telegram.letspack.ru/telegram/send-message).
+ *   ONEC_ALERT_WEBHOOK        URL для алертов: POST form-urlencoded `message=<текст>` + поля
+ *                             type, server, user, user_id, agent, tool (релей telegram.letspack.ru
+ *                             понимает только message; бэкенд insider /api/mcp/gate/aprovodka-alert
+ *                             по полям выбирает получателей — личные сообщения админам и владельцу агента).
+ *   ONEC_ALERT_WEBHOOK_SECRET если задан — уходит заголовком X-MCP-Secret (бэкенд сверяет с секретом
+ *                             aprovodka из реестра MCP). На чужой URL секрет не задавать.
+ *   ONEC_ALERT_DEDUP_MIN      одинаковый алерт (тип + пользователь) не чаще раза в N минут (по умолчанию 10).
  *   ONEC_ALERT_BURST_WRITES   порог «всплеска»: больше N пишущих вызовов за 10 минут
  *                             от одного пользователя → алерт (по умолчанию 50).
  *   ONEC_ALERT_PREFIX         префикс текста алерта (по умолчанию "aprovodka <server>").
@@ -195,28 +200,61 @@ export function writeAuditLine(entry: Record<string, unknown>): void {
 // ──────────────────────────────────────────────────────────────
 
 const alertSeen = new Map<string, number>();
-const ALERT_DEDUP_MS = 5 * 60_000;
 
-/** Алерт на вебхук (fire-and-forget). Одинаковый ключ — не чаще раза в 5 минут. */
-export function sendAlert(dedupKey: string, text: string): void {
+function alertDedupMs(): number {
+  const n = Number(process.env["ONEC_ALERT_DEDUP_MIN"]);
+  return (Number.isFinite(n) && n > 0 ? n : 10) * 60_000;
+}
+
+/** Тип алерта и о ком он — бэкенд по этим полям выбирает получателей. */
+export interface AlertInfo {
+  type: "denied" | "approval" | "burst" | "audit_fail";
+  user?: string | null;
+  user_id?: string | null;
+  agent?: string | null;
+  tool?: string | null;
+}
+
+/** Убрать из текста алерта то, что похоже на секреты (Bearer, ключи agk_/mcpa_/mcp_, JWT). */
+export function scrubAlertText(s: string): string {
+  return s
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***")
+    .replace(/\b(agk|mcpa|mcp)_[A-Za-z0-9]{8,}/g, "$1_***")
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g, "<jwt>");
+}
+
+/** Алерт на вебхук (fire-and-forget). Одинаковый ключ — не чаще раза в ONEC_ALERT_DEDUP_MIN минут. */
+export function sendAlert(dedupKey: string, text: string, info?: AlertInfo): void {
   const url = (process.env["ONEC_ALERT_WEBHOOK"] ?? "").trim();
   const now = Date.now();
+  const dedupMs = alertDedupMs();
   const last = alertSeen.get(dedupKey);
-  if (last && now - last < ALERT_DEDUP_MS) return;
+  if (last && now - last < dedupMs) return;
   alertSeen.set(dedupKey, now);
   if (alertSeen.size > 1000) {
-    for (const [k, t] of alertSeen) if (now - t > ALERT_DEDUP_MS) alertSeen.delete(k);
+    for (const [k, t] of alertSeen) if (now - t > dedupMs) alertSeen.delete(k);
   }
   const prefix = (process.env["ONEC_ALERT_PREFIX"] ?? "").trim() || `aprovodka ${serverLabel()}`;
-  const message = `⚠️ ${prefix}: ${text}`;
+  const message = scrubAlertText(`⚠️ ${prefix}: ${text}`);
   console.error(`[audit-alert] ${message}`);
   if (!url) return;
+  const form = new URLSearchParams({ message, server: serverLabel() });
+  if (info) {
+    form.set("type", info.type);
+    for (const k of ["user", "user_id", "agent", "tool"] as const) {
+      const v = info[k];
+      if (v) form.set(k, v);
+    }
+  }
+  const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
+  const secret = (process.env["ONEC_ALERT_WEBHOOK_SECRET"] ?? "").trim();
+  if (secret) headers["X-MCP-Secret"] = secret;
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 5000);
   fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ message }).toString(),
+    headers,
+    body: form.toString(),
     signal: ctrl.signal,
   })
     .catch((e: unknown) => console.error(`[audit-alert] webhook failed: ${e instanceof Error ? e.message : String(e)}`))
@@ -241,14 +279,18 @@ function burstLimit(): number {
   return Number.isFinite(n) && n > 0 ? n : 50;
 }
 
-function noteBurst(user: string): void {
+function noteBurst(user: string, info?: Omit<AlertInfo, "type">): void {
   const now = Date.now();
   const arr = (burst.get(user) ?? []).filter((t) => t > now - BURST_WINDOW_MS);
   arr.push(now);
   burst.set(user, arr);
   const n = burstLimit();
   if (arr.length > n) {
-    sendAlert(`burst:${user}`, `всплеск записей — ${user}: ${arr.length} пишущих вызовов за 10 минут (порог ${n})`);
+    sendAlert(`burst:${user}`, `всплеск записей — ${user}: ${arr.length} пишущих вызовов за 10 минут (порог ${n})`, {
+      type: "burst",
+      user,
+      ...info,
+    });
   }
 }
 
@@ -356,12 +398,15 @@ export function withAudit<P, R>(
     };
 
     if (isWrite) {
-      noteBurst(ctx.user);
+      noteBurst(ctx.user, { user_id: ctx.user_id, agent: ctx.agent });
       try {
         writeAuditLine({ ...base, phase: "start", args });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        sendAlert(`audit-fail-write`, `журнал аудита недоступен (${msg}) — запись ${tool} от ${ctx.user} ОТКЛОНЕНА`);
+        sendAlert(`audit-fail-write`, `журнал аудита недоступен (${msg}) — запись ${tool} от ${ctx.user} ОТКЛОНЕНА`, {
+          type: "audit_fail",
+          tool,
+        });
         return errorResult(
           `Журнал аудита недоступен (${msg}). Запись в 1С не выполнена: пишущие операции без журнала запрещены (fail-closed). Сообщите администратору.`,
         ) as unknown as R;
@@ -393,13 +438,73 @@ export function withAudit<P, R>(
       writeAuditLine(line);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      sendAlert(`audit-fail-${isWrite ? "w" : "r"}`, `журнал аудита недоступен (${msg}) — вызов ${tool} от ${ctx.user} не записан`);
+      sendAlert(`audit-fail-${isWrite ? "w" : "r"}`, `журнал аудита недоступен (${msg}) — вызов ${tool} от ${ctx.user} не записан`, {
+        type: "audit_fail",
+        tool,
+      });
     }
-    if (status === "denied") sendAlert(`denied:${ctx.user}:${tool}`, `отказ по правам — ${ctx.user}, ${tool}: ${text.slice(0, 200)}`);
-    if (status === "approval_required") sendAlert(`approval:${ctx.request_id}`, `нужно подтверждение — ${ctx.user}, ${tool}`);
+    const who = { user: ctx.user, user_id: ctx.user_id, agent: ctx.agent, tool };
+    if (status === "denied") {
+      sendAlert(`denied:${ctx.user}`, `отказ по правам — ${ctx.user}, ${tool}: ${text.slice(0, 200)}`, { type: "denied", ...who });
+    }
+    if (status === "approval_required") {
+      sendAlert(`approval:${ctx.request_id}`, `нужно подтверждение — ${ctx.user}, ${tool}`, { type: "approval", ...who });
+    }
     if (thrown) throw thrown;
     return result as R;
   };
+}
+
+// ──────────────────────────────────────────────────────────────
+// Отказы шлюза (POST /internal/audit)
+// ──────────────────────────────────────────────────────────────
+
+/**
+ * Шлюз mcp-gate отклонил вызов сам (уровень доступа, «только свои объекты», лимиты и пауза агента,
+ * служебный инструмент) — до aprovodka вызов не дошёл. Шлюз присылает событие сюда, чтобы отказ лёг
+ * в тот же журнал (status denied, source gate) и ушёл тем же алертом. Маршрут закрыт X-MCP-Secret.
+ */
+export function recordGateEvent(body: unknown): { status: number; body: unknown } {
+  if (!auditEnabled()) return { status: 200, body: { ok: true, skipped: "журнал выключен" } };
+  const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const str = (k: string, max = 300): string | null => {
+    const v = b[k];
+    return typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+  };
+  const tool = str("tool", 120);
+  const reason = str("reason", 1000) ?? "отказ шлюза";
+  if (!tool) return { status: 400, body: { ok: false, error: "tool обязателен" } };
+  const user = str("user") ?? "anonymous";
+  const agent = str("agent", 64);
+  const onecUser = str("onec_user");
+  const onecLogin = str("onec_login")?.toLowerCase() ?? null;
+  const line = {
+    kind: "call",
+    source: "gate",
+    request_id: str("request_id") ?? randomUUID(),
+    session_id: str("session_id"),
+    user,
+    user_1c: onecUser ?? (onecLogin ? `token:${onecLogin}` : null),
+    ...(agent ? { agent } : {}),
+    client: str("client"),
+    tool,
+    write_tool: b["write_tool"] === true,
+    level: str("level", 16),
+    args: sanitizeForAudit(b["args"] ?? {}),
+    status: "denied" as AuditStatus,
+    error: reason,
+    duration_ms: 0,
+    result_size: { bytes: 0, rows: null },
+  };
+  writeAuditLine(line);
+  sendAlert(`denied:${user}`, `отказ шлюза — ${user}, ${tool}: ${reason.slice(0, 200)}`, {
+    type: "denied",
+    user,
+    user_id: str("user_id"),
+    agent,
+    tool,
+  });
+  return { status: 200, body: { ok: true, request_id: line.request_id } };
 }
 
 // ──────────────────────────────────────────────────────────────
