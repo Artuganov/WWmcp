@@ -5,7 +5,7 @@
 
 import { z } from "zod";
 import { oneCRawWrite } from "../client.js";
-import { approveOp, appendAudit, getWriteMode, takeRollback } from "../lib/write-safety.js";
+import { approveOp, appendAudit, approvalPolicyEnabled, getWriteMode, takeRollback } from "../lib/write-safety.js";
 
 // ──────────────────────────────────────────────────────────────
 // approve_write — the human gate: binds one approval to one op_hash
@@ -26,7 +26,7 @@ export async function handleApproveWrite(
   params: z.infer<typeof approveWriteSchema>,
 ): Promise<string> {
   const mode = getWriteMode();
-  if (mode !== "approval") {
+  if (mode !== "approval" && !approvalPolicyEnabled()) {
     throw new Error(
       `approve_write requires ONEC_WRITE_MODE=approval (current: ${mode}). ` +
         "In preview mode every write is a dry-run and cannot be approved.",

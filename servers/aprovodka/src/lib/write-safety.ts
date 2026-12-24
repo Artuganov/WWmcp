@@ -21,6 +21,13 @@
  *                        is aborted.
  *   ONEC_AUDIT_ACTOR     "who" recorded in the ledger (default: ONEC_LOGIN).
  *   ONEC_APPROVAL_TTL_SEC  approval lifetime, default 300.
+ *   ONEC_APPROVAL_POLICY   people — подтверждение ПО ПОЛИТИКЕ (ТЗ insider 10506, п. 2.6; владелец 24.12.2026):
+ *                        при ONEC_WRITE_MODE=off людям (вызов через шлюз, не ИИ-агент, не служебный)
+ *                        подтверждение нужно только для опасных операций — проведение и отмена проведения,
+ *                        пометка на удаление, физическое удаление, Posted в данных PATCH, а также пакет
+ *                        больше ONEC_APPROVAL_BULK_MAX (10) объектов за вызов. Черновики, правка непроведённых,
+ *                        файлы — без подтверждения. Агенты не затрагиваются (у них ограничения шлюза).
+ *   ONEC_APPROVAL_BULK_MAX порог «массовой» правки для политики, по умолчанию 10 (11 и больше — подтверждение).
  *
  * Honest limitation: `approve_write` is itself an MCP tool call, so the human
  * gate is the MCP client's own tool-call confirmation UI — this layer makes the
@@ -43,6 +50,45 @@ export interface WriteOp {
 export function getWriteMode(): WriteMode {
   const raw = (process.env["ONEC_WRITE_MODE"] ?? "off").trim().toLowerCase();
   return raw === "preview" || raw === "approval" || raw === "deny" ? raw : "off";
+}
+
+/** Политика подтверждения для людей (ONEC_APPROVAL_POLICY=people) — только при ONEC_WRITE_MODE=off. */
+export function approvalPolicyEnabled(): boolean {
+  return getWriteMode() === "off" && (process.env["ONEC_APPROVAL_POLICY"] ?? "").trim().toLowerCase() === "people";
+}
+
+export function bulkApprovalMax(): number {
+  const n = Number(process.env["ONEC_APPROVAL_BULK_MAX"]);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 10;
+}
+
+/** Человек через шлюз: есть контекст вызова, не ИИ-агент, не прямой/служебный вызов (бэкенд, stdio). */
+function isHumanCall(): boolean {
+  const ctx = currentAuditCtx();
+  return !!ctx && !ctx.agent && !ctx.user.startsWith("direct:");
+}
+
+/** Кто вызвал — к нему привязаны предпросмотр, одобрение и токен отката (чужим не воспользоваться). */
+function callerKey(): string {
+  return currentAuditCtx()?.user ?? "";
+}
+
+/** Опасная операция по политике 2.6: проведение/отмена, пометка удаления, удаление, Posted в PATCH. */
+export function isDangerousOp(op: WriteOp): boolean {
+  if (op.method === "DELETE") return true;
+  const p = parsePath(op.path);
+  if (op.method === "POST" && (p?.action === "Post" || p?.action === "Unpost")) return true;
+  if (op.method === "PATCH" && op.body && typeof op.body === "object") {
+    const b = op.body as Record<string, unknown>;
+    if (b["DeletionMark"] === true) return true;
+    if ("Posted" in b) return true;
+  }
+  return false;
+}
+
+/** Нужно ли подтверждение этой записи по политике (люди + опасная операция). */
+function policyRequiresApproval(op: WriteOp): boolean {
+  return approvalPolicyEnabled() && isHumanCall() && isDangerousOp(op);
 }
 
 function approvalTtlSec(): number {
@@ -168,7 +214,7 @@ function evictOldest<V>(map: Map<string, V>, max: number): void {
 // Approvals — one-shot, hash-bound, TTL'd, in-memory
 // ──────────────────────────────────────────────────────────────
 
-const approvals = new Map<string, { expires: number; reason?: string }>();
+const approvals = new Map<string, { expires: number; reason?: string; owner: string }>();
 
 export function approveOp(hash: string, reason?: string): number {
   // Одобрение без живого предпросмотра — молчаливый сбой: consumeApproval пропустит
@@ -184,8 +230,17 @@ export function approveOp(hash: string, reason?: string): number {
         "нельзя: прежнее состояние не снято, и запись выполнится без токена отката.",
     );
   }
+  const owner = callerKey();
+  const pv = previews.get(hash)!;
+  if (pv.owner !== owner) {
+    appendAudit({ event: "approval_refused", op_hash: hash, reason: "чужой предпросмотр" });
+    throw new Error(
+      `Одобрить операцию op_hash=${hash} может только тот, кто её запросил. Повторите вызов от своего имени — ` +
+        "придёт свой предпросмотр.",
+    );
+  }
   const ttl = approvalTtlSec();
-  approvals.set(hash, { expires: Date.now() + ttl * 1000, ...(reason ? { reason } : {}) });
+  approvals.set(hash, { expires: Date.now() + ttl * 1000, owner, ...(reason ? { reason } : {}) });
   appendAudit({ event: "approved", op_hash: hash, reason: reason ?? null, ttl_sec: ttl });
   return ttl;
 }
@@ -193,8 +248,42 @@ export function approveOp(hash: string, reason?: string): number {
 function consumeApproval(hash: string): boolean {
   const a = approvals.get(hash);
   if (!a) return false;
+  if (a.owner !== callerKey()) return false;
   approvals.delete(hash);
   return a.expires > Date.now();
+}
+
+/**
+ * Массовая правка по политике (пакет больше ONEC_APPROVAL_BULK_MAX объектов от человека): первый вызов —
+ * предпросмотр пакета с op_hash, после approve_write(op_hash) тот же вызов выполняется. null — подтверждение
+ * не нужно (или уже дано), можно выполнять.
+ */
+export function bulkApprovalGate(tool: string, count: number, args: unknown): PreviewEnvelope | null {
+  if (!approvalPolicyEnabled() || !isHumanCall() || count <= bulkApprovalMax()) return null;
+  const hash = opHash({ method: "POST", path: `/bulk/${tool}`, body: args });
+  if (consumeApproval(hash)) {
+    appendAudit({ event: "bulk_approved_run", op_hash: hash, tool, count });
+    previews.delete(hash);
+    return null;
+  }
+  const envelope: PreviewEnvelope = {
+    write_safety: "preview",
+    mode: "approval",
+    op_hash: hash,
+    operation: { method: "POST", entity: null, ref_key: null, action: `bulk:${tool}`, path: `/bulk/${tool}`, body: null },
+    changes: { kind: "bulk", tool, objects: count, threshold: bulkApprovalMax() },
+    reversible: false,
+    rollback_plan: null,
+    irreversible_reason: "Пакетная операция: отката одним токеном нет, каждую позицию возвращают отдельно.",
+    next_step:
+      `Ничего не записано: пакет из ${count} объектов (больше ${bulkApprovalMax()}) требует подтверждения. ` +
+      `Покажите человеку, что будет сделано; только после его явного «да» вызовите approve_write(op_hash="${hash}") ` +
+      "и повторите этот же вызов с теми же аргументами.",
+  };
+  evictOldest(previews, PREVIEW_MAX);
+  previews.set(hash, { envelope, owner: callerKey() });
+  appendAudit({ event: "preview", op_hash: hash, mode: "policy", method: "BULK", path: `/bulk/${tool}`, count });
+  return envelope;
 }
 
 /** Drop all in-memory approvals, previews and rollback tokens (used by tests). */
@@ -212,6 +301,7 @@ export interface Rollback {
   token: string;
   inverse: WriteOp;
   describes: string;
+  owner: string;
 }
 
 /** ponytail: in-memory + capped; the ledger keeps the inverse op for manual replay after a restart. */
@@ -277,7 +367,7 @@ function irreversibleReason(op: WriteOp, p: ParsedPath | null, readError?: strin
 function registerRollback(hash: string, op: WriteOp, before?: Record<string, unknown>): Rollback | null {
   const inv = inverseOf(op, before);
   if (!inv) return null;
-  const rb: Rollback = { token: `rb-${hash}`, ...inv };
+  const rb: Rollback = { token: `rb-${hash}`, ...inv, owner: callerKey() };
   evictOldest(rollbacks, ROLLBACK_MAX);
   rollbacks.set(rb.token, rb);
   appendAudit({
@@ -293,7 +383,8 @@ function registerRollback(hash: string, op: WriteOp, before?: Record<string, unk
 /** One-shot lookup — a rollback token is consumed by use. */
 export function takeRollback(token: string): Rollback | undefined {
   const rb = rollbacks.get(token);
-  if (rb) rollbacks.delete(token);
+  if (!rb || rb.owner !== callerKey()) return undefined;
+  rollbacks.delete(token);
   return rb;
 }
 
@@ -340,7 +431,7 @@ export function isSafetyEnvelope(x: unknown): x is PreviewEnvelope | ExecutedEnv
 }
 
 /** Previews awaiting approval — keeps the captured pre-write state for the rollback token. */
-const previews = new Map<string, { envelope: PreviewEnvelope; before?: Record<string, unknown> }>();
+const previews = new Map<string, { envelope: PreviewEnvelope; before?: Record<string, unknown>; owner: string }>();
 
 /**
  * Потолок карты предпросмотров — как у rollbacks.
@@ -379,7 +470,7 @@ async function buildPreview(
   hash: string,
   mode: WriteMode,
   read: ReadFn,
-): Promise<{ envelope: PreviewEnvelope; before?: Record<string, unknown> }> {
+): Promise<{ envelope: PreviewEnvelope; before?: Record<string, unknown>; owner: string }> {
   const p = parsePath(op.path);
   let changes: Record<string, unknown>;
   let before: Record<string, unknown> | undefined;
@@ -446,7 +537,7 @@ async function buildPreview(
         ? `Nothing was written. Show this to the operator; after an explicit human "yes" call approve_write(op_hash="${hash}") and then re-run this exact tool call with identical arguments.`
         : "Nothing was written. ONEC_WRITE_MODE=preview disables all writes — set ONEC_WRITE_MODE=approval (or off) to execute.",
   };
-  return { envelope, ...(before ? { before } : {}) };
+  return { envelope, owner: callerKey(), ...(before ? { before } : {}) };
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -463,7 +554,9 @@ export async function guardWrite(
   exec: () => Promise<unknown>,
   read: ReadFn,
 ): Promise<unknown> {
-  const mode = getWriteMode();
+  const policy = policyRequiresApproval(op);
+  // Политика 2.6: опасная операция человека идёт через тот же гейт approval, остальное — как в off.
+  const mode: WriteMode = policy ? "approval" : getWriteMode();
   const hash = opHash(op);
 
   // deny: write tools are not registered, so this is unreachable through the
@@ -484,7 +577,7 @@ export async function guardWrite(
     appendAudit({
       event: "preview",
       op_hash: hash,
-      mode,
+      mode: policy ? "policy" : mode,
       method: op.method,
       path: op.path,
       body: op.body ?? null,

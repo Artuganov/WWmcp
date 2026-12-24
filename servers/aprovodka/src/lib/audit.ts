@@ -447,7 +447,8 @@ export function withAudit<P, R>(
     if (status === "denied") {
       sendAlert(`denied:${ctx.user}`, `отказ по правам — ${ctx.user}, ${tool}: ${text.slice(0, 200)}`, { type: "denied", ...who });
     }
-    if (status === "approval_required") {
+    // Запрос подтверждения по политике 2.6 — штатный шаг каждого проведения человеком; алерт только по ONEC_ALERT_APPROVAL=1.
+    if (status === "approval_required" && (process.env["ONEC_ALERT_APPROVAL"] ?? "").trim() === "1") {
       sendAlert(`approval:${ctx.request_id}`, `нужно подтверждение — ${ctx.user}, ${tool}`, { type: "approval", ...who });
     }
     if (thrown) throw thrown;

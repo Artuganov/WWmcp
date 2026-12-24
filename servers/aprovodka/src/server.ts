@@ -102,7 +102,7 @@ import {
   rollbackWriteSchema, handleRollbackWrite,
 } from "./tools/safety.js";
 import { registerPresetTools } from "./tools/presets.js";
-import { getWriteMode } from "./lib/write-safety.js";
+import { getWriteMode, approvalPolicyEnabled, bulkApprovalGate } from "./lib/write-safety.js";
 import { auditEnabled, withAudit, currentAuditCtx, readAuditLog } from "./lib/audit.js";
 
 export const logger = createLogger("aprovodka");
@@ -233,9 +233,9 @@ export function countRegisteredTools(modules: Set<ModuleName>): number {
   }
   // get_audit_log — только при включённом журнале (ONEC_AUDIT_DIR).
   if (auditEnabled()) count += 1;
-  // approve_write + rollback_write существуют только при preview/approval:
-  // в deny одобрять нечего, в off гейта нет.
-  if (mode === "preview" || mode === "approval") count += 2;
+  // approve_write + rollback_write существуют только при preview/approval или политике для людей
+  // (ONEC_APPROVAL_POLICY=people): в deny одобрять нечего, в чистом off гейта нет.
+  if (mode === "preview" || mode === "approval" || approvalPolicyEnabled()) count += 2;
   return count;
 }
 
@@ -786,9 +786,12 @@ export function createServer(): McpServer {
       "— пакет собирается на стороне клиента, с ограничением параллелизма и отчётом об успехе или " +
       "ошибке по каждой позиции.",
       batchCreateDocumentsSchema.shape,
-      withErrorHandling(async (params) => ({
-        content: [{ type: "text", text: await handleBatchCreateDocuments(params) }],
-      })),
+      withErrorHandling(async (params) => {
+        // Политика 2.6: пакет больше порога от человека — сначала подтверждение (approve_write).
+        const gate = bulkApprovalGate("batch_create_documents", params.documents.length, params);
+        if (gate) return { content: [{ type: "text", text: JSON.stringify(gate) }] };
+        return { content: [{ type: "text", text: await handleBatchCreateDocuments(params) }] };
+      }),
     );
 
     writeTool(
@@ -797,9 +800,12 @@ export function createServer(): McpServer {
       "OData PATCH по своему Ref_Key. По каждой позиции отдельно сообщается успех или ошибка; отказ " +
       "части позиций не прерывает пакет.",
       batchUpdateCatalogItemsSchema.shape,
-      withErrorHandling(async (params) => ({
-        content: [{ type: "text", text: await handleBatchUpdateCatalogItems(params) }],
-      })),
+      withErrorHandling(async (params) => {
+        // Политика 2.6: пакет больше порога от человека — сначала подтверждение (approve_write).
+        const gate = bulkApprovalGate("batch_update_catalog_items", params.updates.length, params);
+        if (gate) return { content: [{ type: "text", text: JSON.stringify(gate) }] };
+        return { content: [{ type: "text", text: await handleBatchUpdateCatalogItems(params) }] };
+      }),
     );
 
     server.tool(
@@ -950,7 +956,7 @@ export function createServer(): McpServer {
     );
   }
 
-  if (gateMode === "preview" || gateMode === "approval") {
+  if (gateMode === "preview" || gateMode === "approval" || approvalPolicyEnabled()) {
     server.tool(
       "approve_write",
       "Одобрение ОДНОЙ отложенной операции записи в 1С по значению op_hash из её предпросмотра. " +

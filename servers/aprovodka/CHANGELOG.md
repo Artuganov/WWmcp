@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.26.0
+
+### Minor Changes
+
+- Подтверждение опасных операций по политике (insider 10506 п. 2.6, #qvlyy): `ONEC_APPROVAL_POLICY=people` при
+  `ONEC_WRITE_MODE=off` — людям проведение/отмена, пометка удаления, удаление, `Posted` в PATCH и пакеты больше
+  `ONEC_APPROVAL_BULK_MAX` (10) — через предпросмотр + `approve_write` + повтор вызова; агентам и служебным вызовам — как
+  раньше. Предпросмотр, одобрение и токен отката привязаны к пользователю. Алерт approval — только `ONEC_ALERT_APPROVAL=1`.
+
 ## 4.25.0
 
 ### Minor Changes
