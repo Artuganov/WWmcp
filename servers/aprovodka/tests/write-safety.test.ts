@@ -88,9 +88,9 @@ describe("write-safety", () => {
 
   it("safety tools are not counted while the gate is off", () => {
     delete process.env["ONEC_SERVICES"];
-    expect(countRegisteredTools(getEnabledModules())).toBe(57);
+    expect(countRegisteredTools(getEnabledModules())).toBe(58);
     process.env["ONEC_WRITE_MODE"] = "approval";
-    expect(countRegisteredTools(getEnabledModules())).toBe(59);
+    expect(countRegisteredTools(getEnabledModules())).toBe(60);
   });
 
   // ── preview mode ──

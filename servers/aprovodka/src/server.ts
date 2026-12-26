@@ -51,6 +51,7 @@ import {
   setInteractionSubjectSchema, handleSetInteractionSubject,
   setInteractionReviewedSchema, handleSetInteractionReviewed,
 } from "./tools/interactions.js";
+import { setOriginalStateSchema, handleSetOriginalState } from "./tools/originals.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
   fillPurchaseByDocumentsSchema, handleFillPurchaseByDocuments,
@@ -171,7 +172,7 @@ export function unsupportedNodeMessage(
 export const MODULE_TOOL_COUNTS = {
   meta: 5,        // list_entities + get_document_by_number + get_metadata + describe_entity + get_config_preset — always on
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
-  documents: 20,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status + move_mail_to_folder + load_statement_file + set_interaction_subject/reviewed
+  documents: 21,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status + move_mail_to_folder + load_statement_file + set_interaction_subject/reviewed + set_original_state
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
   reports: 4,     // get_report + list_reports + run_report + get_report_result
   odata: 1,       // odata_query
@@ -189,7 +190,7 @@ export const MODULE_TOOL_COUNTS = {
  */
 export const MODULE_WRITE_TOOL_COUNTS: Partial<Record<keyof typeof MODULE_TOOL_COUNTS, number>> = {
   catalogs: 2,   // create_catalog_item + update_catalog_item
-  documents: 16,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_* + bank_statements_* + move_mail_to_folder + load_statement_file + set_interaction_subject/reviewed
+  documents: 17,  // create/update/post/unpost/delete_document + send_rfq + append/replace_document_lines + fill_* + bank_statements_* + move_mail_to_folder + load_statement_file + set_interaction_subject/reviewed + set_original_state
   registers: 1,  // write_information_register
   constants: 1,  // set_constant
   shortcuts: 1,  // set_deletion_mark
@@ -545,6 +546,18 @@ export function createServer(): McpServer {
       setInteractionReviewedSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleSetInteractionReviewed(params) }],
+      })),
+    );
+    writeTool(
+      "set_original_state",
+      "Состояние оригинала первичного документа (учёт оригиналов УТ): по умолчанию «Оригинал получен», штатным методом " +
+      "БСП — как команда «Состояние оригинала» в списке документов (печатные формы и общее состояние, журнал). Регистр " +
+      "СостоянияОригиналовПервичныхДокументов напрямую не писать и не читать odata_query (тяжёлый запрос). Документ должен " +
+      "быть проведён. dry_run=true — только текущее состояние. Пример: {document_type: \"Document_ПриобретениеТоваровУслуг\", " +
+      "document_ref: \"<Ref_Key>\"}. Ответ: ok, previous_state(_ref), current_state(_ref), result (Изменено/НеИзменено/НеПроведено), error.",
+      setOriginalStateSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleSetOriginalState(params) }],
       })),
     );
     server.tool(

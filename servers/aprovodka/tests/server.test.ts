@@ -79,9 +79,9 @@ describe("countRegisteredTools", () => {
     process.env = { ...originalEnv };
   });
 
-  it("default config = 57 tools (5 meta + 52 optional)", () => {
+  it("default config = 58 tools (5 meta + 53 optional)", () => {
     delete process.env["ONEC_SERVICES"];
-    expect(countRegisteredTools(getEnabledModules())).toBe(57);
+    expect(countRegisteredTools(getEnabledModules())).toBe(58);
   });
 
   it("ONEC_SERVICES=catalogs = 8 tools (5 meta + 3 catalog)", () => {
@@ -89,9 +89,9 @@ describe("countRegisteredTools", () => {
     expect(countRegisteredTools(getEnabledModules())).toBe(8);
   });
 
-  it("ONEC_SERVICES=documents = 25 tools (5 meta + 20 documents)", () => {
+  it("ONEC_SERVICES=documents = 26 tools (5 meta + 21 documents)", () => {
     process.env["ONEC_SERVICES"] = "documents";
-    expect(countRegisteredTools(getEnabledModules())).toBe(25);
+    expect(countRegisteredTools(getEnabledModules())).toBe(26);
   });
 });
 
@@ -168,7 +168,7 @@ describe("ONEC_WRITE_MODE=deny", () => {
     "batch_create_documents", "batch_update_catalog_items",
     "attach_file", "create_file_folder", "send_rfq", "append_document_lines", "replace_document_lines",
     "fill_purchase_by_documents", "fill_customs_declaration", "bank_statements_start", "bank_statements_sms",
-    "move_mail_to_folder", "load_statement_file", "set_interaction_subject", "set_interaction_reviewed",
+    "move_mail_to_folder", "load_statement_file", "set_interaction_subject", "set_interaction_reviewed", "set_original_state",
   ];
 
   it("registers exactly 32 tools and none of them writes", async () => {
@@ -202,7 +202,7 @@ describe("ONEC_WRITE_MODE=deny", () => {
       process.env["ONEC_WRITE_MODE"] = mode;
       const names = await listRegisteredTools();
       for (const w of WRITE_TOOLS) expect(names, mode).toContain(w);
-      expect(names.length, mode).toBe(mode === "off" ? 57 : 59);
+      expect(names.length, mode).toBe(mode === "off" ? 58 : 60);
       expect(names.length, mode).toBe(countRegisteredTools(getEnabledModules()));
     }
   });
