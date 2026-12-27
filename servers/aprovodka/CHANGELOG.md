@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.28.0
+
+### Minor Changes
+
+- `get_event_log` (insider #q25l0): журнал регистрации 1С, только чтение — `POST /hs/aprovodka/eventlog` расширения
+  MCP_Файлы (`ВыгрузитьЖурналРегистрации`, привилегированный режим). Отборы: окно date_from/date_to (время МСК,
+  не больше 7 дней, по умолчанию 24 ч), user, event, metadata, data_type+data_ref, level, application,
+  comment_contains; limit 200 (до 1000), от новых к старым. Валидация окна до вызова 1С.
+
 ## 4.27.0
 
 ### Minor Changes

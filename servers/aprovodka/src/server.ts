@@ -52,6 +52,7 @@ import {
   setInteractionReviewedSchema, handleSetInteractionReviewed,
 } from "./tools/interactions.js";
 import { setOriginalStateSchema, handleSetOriginalState } from "./tools/originals.js";
+import { getEventLogSchema, handleGetEventLog } from "./tools/event-log.js";
 import { sendRfqSchema, handleSendRfq } from "./tools/rfq.js";
 import {
   fillPurchaseByDocumentsSchema, handleFillPurchaseByDocuments,
@@ -174,7 +175,7 @@ export const MODULE_TOOL_COUNTS = {
   catalogs: 3,    // get_catalogs + create_catalog_item + update_catalog_item
   documents: 21,  // get/create/update + post/unpost/delete + get_document_lines + send_rfq + append/replace_document_lines + fill_purchase_by_documents + fill_customs_declaration + bank_statements_start/sms + list_bank_accounts + get_bank_sync_status + move_mail_to_folder + load_statement_file + set_interaction_subject/reviewed + set_original_state
   registers: 3,   // get_register + write_information_register + get_accumulation_balance
-  reports: 4,     // get_report + list_reports + run_report + get_report_result
+  reports: 5,     // get_report + list_reports + run_report + get_report_result + get_event_log
   odata: 1,       // odata_query
   constants: 2,   // get_constant + set_constant
   accounting: 2,  // get_accounting_register + get_accounting_balance
@@ -683,6 +684,21 @@ export function createServer(): McpServer {
       getReportResultSchema.shape,
       withErrorHandling(async (params) => ({
         content: [{ type: "text", text: await handleGetReportResult(params) }],
+      })),
+    );
+
+    server.tool(
+      "get_event_log",
+      "Журнал регистрации 1С (только чтение; через OData его нет): кто, когда и что менял, входы, ошибки, фоновые " +
+      "задания. Отборы: date_from/date_to (время МСК; окно не больше 7 дней, по умолчанию последние 24 часа), user (имя " +
+      "пользователя ИБ), event (_$Data$_.Update, _$Data$_.Post, _$Session$_.AuthenticationError…), metadata " +
+      "(Документ.ЗаказКлиента), data_type+data_ref (история одного объекта), level (Ошибка…), application (1CV8C, " +
+      "BackgroundJob…), comment_contains; limit — по умолчанию 200, максимум 1000. Записи от новых к старым. Журнал " +
+      "огромный (сотни записей в минуту): без отборов большое окно даст только самые свежие записи (has_more) и " +
+      "долгий ответ — сначала сужайте отбором (объект, пользователь, событие) и окном.",
+      getEventLogSchema.shape,
+      withErrorHandling(async (params) => ({
+        content: [{ type: "text", text: await handleGetEventLog(params) }],
       })),
     );
   }
